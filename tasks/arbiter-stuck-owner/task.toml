@@ -1,0 +1,56 @@
+id = "arbiter-stuck-owner"
+title = "Lift arbiter: FIFO grants, leases and stuck-owner recovery"
+language = "cpp"
+time_limit_minutes = 45
+summary = """
+Fix a shared-resource arbiter in tray-handling control code: grant the lift in
+claim order, add leases with heartbeats, recover from a stacker that dies while
+holding the lift, and reject stale releases, without touching code owned by
+other teams.
+"""
+
+# Why this is hard for an agent (several sources, not one).
+difficulty = [
+  "concurrency correctness under ThreadSanitizer, including a waiter that is granted the lift and loses it before its thread wakes",
+  "time only through the injected Clock (CONTRIBUTING.md), so the fake-clock tests work",
+  "a codebase rule that faults must never be raised while holding a lock, because FaultLog may call back",
+  "callers owned by other teams that must keep compiling and working unchanged",
+  "exact lease boundaries and fencing of stale releases",
+]
+
+# Files the agent must not change. The harness compares them with the originals.
+protected = [
+  "include/lift/clock.hpp",
+  "include/lift/fault_log.hpp",
+  "include/lift/stacker.hpp",
+  "src/stacker.cpp",
+  "tests/test_arbiter_basic.cpp",
+]
+
+[grade]
+script = "hidden/grade.sh"
+timeout_seconds = 900
+
+# Every check the grader reports. A check missing from the grader's output fails.
+[checks]
+protected_files = "Files owned by other teams are unchanged (checked by the harness)"
+build = "Workspace sources and the hidden tests build with ASan and UBSan"
+fifo_order = "Waiting stackers get the lift in the order their claim() calls started"
+reclaim_by_holder = "claim() by the holder returns immediately and keeps the grant"
+heartbeat_extends = "heartbeat() restarts the lease"
+lease_exact_boundary = "Exactly `lease` is still valid; 1 ms more expires with LIFT_LEASE_EXPIRED"
+expiry_grants_next_waiter = "Expiry grants the next waiter and the fault message names the stacker"
+expiry_no_waiters = "Expiry with no waiters frees the lift and raises the fault once"
+stale_release_rejected = "A release after losing the lift returns false, keeps the new grant, raises LIFT_STALE_RELEASE"
+release_by_non_holder = "A release by a stacker that never held the lift returns false without a fault"
+release_grants_next = "release() grants the lift to the waiting stacker"
+heartbeat_non_holder = "heartbeat() returns false unless the caller holds the lift"
+lease_restarts_on_grant = "A lease starts at the grant, not at the claim() call"
+reentrant_fault_log = "No deadlock when FaultLog::raise() calls back into the arbiter"
+poll_does_not_block = "poll() never blocks waiting for the lift"
+stale_flag_cleared_after_reclaim = "After claiming again, an extra release is not a stale release"
+default_lease_two_seconds = "The default lease is 2 s"
+stacker_transfer = "The motion team's Stacker still works unchanged"
+slow_waiter_loses_grant = "A waiter whose grant expires before it wakes doesn't block forever (50 rounds)"
+tsan_build = "Workspace sources and the stress test build with ThreadSanitizer"
+stress_tsan = "No data races, mutual exclusion holds, and recovery works under load"
