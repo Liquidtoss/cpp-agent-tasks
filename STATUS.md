@@ -1,10 +1,10 @@
 # Automation status
 
-Updated 2026-12-17 11:19 UTC.
+Updated 2026-12-17 11:25 UTC.
 
-- Phase 1 of 11: **inventory**, step **baseline**
+- Phase 1 of 11: **inventory**, step **implement**
 - Approved phases: none yet
-- Model steps: 0 in 5 h (cap 6), 0 in 7 days (cap 48); estimated $0 this week
+- Model steps: 1 in 5 h (cap 6), 1 in 7 days (cap 48); estimated $1.25 this week
 - Next eligible: now
 - Repairs this phase: 0; consecutive errors: 0
 
