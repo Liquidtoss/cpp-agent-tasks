@@ -2,6 +2,10 @@
 
 Rules for any coding agent (Claude Code, Codex) that builds or changes tasks or the harness here.
 
+## Plan
+
+`docs/plan.md` is the roadmap: work through it in order, tick boxes as you go, and follow its budget and safety rules.
+
 ## Tasks
 
 - Read `docs/writing-tasks.md` before adding or changing a task.

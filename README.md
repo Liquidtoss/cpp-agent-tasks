@@ -58,7 +58,7 @@ ThreadSanitizer needs `sudo sysctl vm.mmap_rnd_bits=28` on recent Linux kernels.
 
 ## Status
 
-Early. The harness and the first task are in place, and the first task's grader passes QA. Agent runs, failure analysis and more tasks are next:
+Early. The harness and the first task are in place, and the first task's grader passes QA. Agent runs, failure analysis and more tasks are next; the full roadmap is in [docs/plan.md](docs/plan.md):
 
 - [x] Task format, Python harness and grader QA
 - [x] Task 1: lift arbiter with stuck-owner recovery
