@@ -6,11 +6,15 @@ Written from sampled transcripts (at least 10 trials per agent). For each failur
 
 | Agent | Model | Trials | Passed | Mean score | Date |
 |---|---|---|---|---|---|
-| _no runs yet_ | | | | | |
+| Claude Code 2.1.351 (shakedown) | claude-sonnet-5-5 | 2 | 1 | 0.98 | 2026-12-17 |
 
 ## Failure modes
 
-_None recorded yet._
+_Full analysis after 10 or more trials per agent. Shakedown notes (2 trials, run `20261217-101113-stage-1-shakedown`):_
+
+- **Missed grant (1 of 2).** Trial 1's waiters wait for `granted_ticket_ == ticket` and reset `granted_ticket_` once they wake. When `poll()` expires a granted waiter before its thread wakes, the next grant overwrites the ticket and that `claim()` never returns. Its own fake-clock tests passed under ThreadSanitizer because none of them expires a waiter between grant and wake-up. Caught by `slow_waiter_loses_grant` in round 0. This is a real model limitation: the ticket describes the slow-stacker scenario, and the reference handles it.
+- **Trial 2 avoided it** with a per-waiter `granted` flag, and its final message flagged the slow-waiter case as an open decision.
+- **Both** raised faults after releasing the lock, as CONTRIBUTING.md requires, and both said they hadn't run the AddressSanitizer build. Each took about 45 s in 5 turns, using only Bash.
 
 ## Anticipated failure modes (from building the reference solution)
 

@@ -19,7 +19,7 @@ Done when CI is green on `main` and the agent image builds.
 ## Stage 1: First agent runs on task 1
 
 - [x] Agent runs on GitHub Actions: `.github/workflows/agent-runs.yml` runs `run-request.toml` (one job per trial) and pushes results to the `run-results` branch. Claude Code uses the secret `CLAUDE_CODE_OAUTH_TOKEN` (subscription) or `ANTHROPIC_API_KEY`; Codex needs `OPENAI_API_KEY`.
-- [ ] Shakedown: 2 trials each of `claude-code` and `codex` on `arbiter-stuck-owner` with the Docker backend (start from `run-request.example.toml`). Check that each trial saves the transcript, the final message, the diff and the grade. Fix the harness where it doesn't.
+- [x] Shakedown (Claude Code; Codex waits for an API key): 2 trials each of `claude-code` and `codex` on `arbiter-stuck-owner` with the Docker backend (start from `run-request.example.toml`). Check that each trial saves the transcript, the final message, the diff and the grade. Fix the harness where it doesn't.
 - [ ] 10 trials per agent. Record the model and CLI version in each result.
 - [ ] `tasks/arbiter-stuck-owner/FAILURES.md`: the results table; each failure mode, how often it occurred, and a transcript excerpt; and for each mode, whether it's a model limitation or a flaw in the task. Fix task flaws and note the fix.
 - [ ] If an agent passes 8 or more of 10, make the task harder (add a source of difficulty), re-validate, and keep the earlier results labelled with the old version.

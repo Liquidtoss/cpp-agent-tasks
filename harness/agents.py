@@ -25,6 +25,10 @@ class AgentRun:
     seconds: float
     timed_out: bool
     final_message: str = ""
+    model: str = ""          # as the agent reported it
+    agent_version: str = ""
+    turns: int | None = None
+    cost_usd: float | None = None  # the agent's own estimate (subscription runs aren't billed)
 
 
 def _overlay(src: Path, dst: Path) -> None:
@@ -99,15 +103,23 @@ class ClaudeCodeAgent(_CliAgent):
         if self.max_budget_usd:
             argv += ["--max-budget-usd", str(self.max_budget_usd)]
         run = backend.run_agent(task, argv, workspace, self._env(), timeout=task.time_limit_minutes * 60)
-        final = ""
+        final, info = "", {}
         for line in run.stdout.splitlines():
             try:
                 event = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if event.get("type") == "system" and event.get("subtype") == "init":
+                info["model"] = str(event.get("model", ""))
+                info["agent_version"] = str(event.get("claude_code_version", ""))
             if event.get("type") == "result":
                 final = str(event.get("result", ""))
-        return self._finish(run, log_dir, final)
+                info["turns"] = event.get("num_turns")
+                info["cost_usd"] = event.get("total_cost_usd")
+        result = self._finish(run, log_dir, final)
+        for key, value in info.items():
+            setattr(result, key, value)
+        return result
 
 
 class CodexAgent(_CliAgent):

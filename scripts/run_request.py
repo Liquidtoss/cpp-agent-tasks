@@ -57,7 +57,7 @@ def trial(entry_json: str, out_dir: str) -> None:
     agent = make_agent(e["agent"], e.get("model"), e.get("max_budget_usd"))
     trial_dir = Path(out_dir) / task.id / e["agent"].replace(":", "-") / f"trial-{int(e['trial']):02d}"
     record = run_trial(task, agent, make_backend("docker"), trial_dir)
-    record["model"] = e.get("model")
+    record["requested_model"] = e.get("model")
     (trial_dir / "result.json").write_text(json.dumps(record, indent=2))
     g = record["grade"]
     print(f"{task.id} / {e['agent']} trial {e['trial']}: {'PASS' if g['passed'] else 'FAIL'} "
