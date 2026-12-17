@@ -35,6 +35,8 @@ How the failure-analysis pipeline (ingest, trials, classification, evidence, gra
   final_message.md        the agent's last message
   transcript.jsonl        coding agents only: raw CLI event stream
   agent.stderr            coding agents only
+  grade/workspace/        the grader's copy of workspace/ without .git (harness/grade.py, grade())
+  grade/out/              files the grader wrote (backend.run_grader output folder)
   grade/grader.stdout     CHECK lines and build/sanitizer output
   grade/grader.stderr
   result.json             {task, agent, backend, started, agent_run{...}, grade{passed, score, checks[], seconds, grader_timed_out, unexpected_checks}}
@@ -42,7 +44,24 @@ How the failure-analysis pipeline (ingest, trials, classification, evidence, gra
 <run_dir>/summary.json    from harness.report.summarize
 ```
 
-Real trials are published to the `run-results` branch as `<request>/<task>/<agent>-<model>/trial-NN/` by `scripts/publish_results.sh`. Local runs go to `runs/` (git-ignored).
+Ingestion reads the agent's `workspace/` and `changes.diff` only. `grade/workspace/` is a copy made for grading and `grade/out/` holds grader output, so reading them as agent files would count every file twice.
+
+**Published layout.** Real trials are pushed to the `run-results` branch by `scripts/publish_results.sh MERGED_DIR DEST_NAME`. The top folder is the destination name, not the request name:
+
+- `agent-runs.yml`: `<UTC stamp>-<request>-<sha7>` (stamp `%Y%m%d-%H%M%S`, first 7 characters of the commit SHA)
+- `republish.yml`: `<UTC stamp>-<request>-run<RUN_ID>`
+
+So one request can appear in several top folders (for example `20261217-104330-...` and `20261217-104703-...`). Under it:
+
+```
+<dest>/
+  SUMMARY.txt                         printed summaries
+  run-request.toml | republish-request.toml
+  <task>/<agent-label>/summary.json   one per agent and model (scripts/run_request.py summarize)
+  <task>/<agent-label>/trial-NN/      trial folders as above
+```
+
+`<agent-label>` is `harness.report.trial_label(agent, requested_model)`. Local runs go to `runs/` (git-ignored).
 
 ### Representative task
 
@@ -51,7 +70,7 @@ Real trials are published to the `run-results` branch as `<request>/<task>/<agen
 ### Existing artifacts
 
 - **Synthetic, free, reproducible:** trials from `noop`, `reference` and each `mutant:<name>` via `python -m harness run arbiter-stuck-owner --agent mutant:lifo --backend local`. They have no transcript, so ingestion fixtures for transcripts must be written by hand.
-- **Real:** Claude Code shakedown and Stage 1 trials on the `run-results` branch, summarised in `tasks/arbiter-stuck-owner/FAILURES.md`. They contain raw transcripts: read them in place, never copy them into `main`.
+- **Real:** Claude Code trials exist only on the `run-results` branch. `tasks/arbiter-stuck-owner/FAILURES.md` in this tree covers only the 2-trial shakedown (`20261217-101113-stage-1-shakedown`). The Stage 1 trials to use are in the `20261217-104703-...` folder; ignore `20261217-104330-...`. They contain raw transcripts: read them in place, never copy them into `main`.
 - **Not yet available:** Codex trajectories (needs `OPENAI_API_KEY`), any second task.
 
 ## Smallest integration design
@@ -75,7 +94,7 @@ Real trials are published to the `run-results` branch as `<request>/<task>/<agen
 ## Schema decisions
 
 - Every normalised record carries `schema_version` (integer, starts at 1) and `synthetic` (bool).
-- Stable IDs: `trial_id = <task>/<agent-label>/<run-or-request>/trial-NN`; event IDs are `<trial_id>#<line number>` in the original transcript.
+- Stable IDs: `trial_id = <source>/<task>/<agent-label>/trial-NN`, where `<source>` is the full published folder name (`<UTC stamp>-<request>-<sha7>` or `<UTC stamp>-<request>-run<ID>`) for `run-results` trials, or `local/<run folder name>` for local runs. Using the full folder name, not the request name, keeps republished runs distinct and stable. Event IDs are `<trial_id>#<line number>` in the original transcript.
 - Missing values are `null` with no default; the reason, when known, goes in a sibling `*_missing_reason` field.
 - Infrastructure failures (agent timeout before any edit, missing credentials, grader timeout) are a separate outcome, not an agent failure.
 - Taxonomy labels, attributions and review status are versioned with the taxonomy, so a record can be re-classified without losing the old labels.
@@ -109,6 +128,8 @@ The controller runs both after each phase. Paid commands (`--agent claude-code`,
 - `harness/__main__.py`
 - `scripts/run_request.py`
 - `scripts/publish_results.sh`
+- `.github/workflows/agent-runs.yml`
+- `.github/workflows/republish.yml`
 - `tasks/arbiter-stuck-owner/task.toml`
 - `tasks/arbiter-stuck-owner/hidden/grade.sh`
 - `tasks/arbiter-stuck-owner/FAILURES.md`

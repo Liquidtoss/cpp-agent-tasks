@@ -46,6 +46,17 @@ class EvalMapTest(unittest.TestCase):
         self.assertIn("arbiter-stuck-owner", self.text)
         self.assertTrue((REPO_ROOT / "tasks" / "arbiter-stuck-owner" / "task.toml").is_file())
 
+    def test_trial_layout_names_grader_copies(self):
+        # The grader's copy must be named so ingestion can skip it.
+        self.assertIn("grade/workspace/", self.text)
+        self.assertIn("grade/out/", self.text)
+
+    def test_published_layout_uses_dest_folder(self):
+        # Negative control: the old request-only layout must not come back.
+        self.assertNotIn("<request>/<task>/<agent>-<model>/trial-NN/", self.text)
+        self.assertIn("<UTC stamp>-<request>-<sha7>", self.text)
+        self.assertIn("<UTC stamp>-<request>-run<RUN_ID>", self.text)
+
 
 if __name__ == "__main__":
     unittest.main()
