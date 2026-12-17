@@ -208,7 +208,7 @@ class Job:
         git(ROOT, 'add', '-A', 'state.json', 'history', 'STATUS.md')
         if git(ROOT, 'diff', '--cached', '--quiet', check=False).returncode:
             git(ROOT, '-c', 'user.name=automation', '-c', 'user.email=automation@localhost',
-                'commit', '-q', '-m', message)
+                'commit', '-q', '-m', message + ' [skip ci]')
         p = git(ROOT, 'push', '-q', 'origin', 'HEAD:refs/heads/' + self.c['state_branch'], check=False)
         if p.returncode:
             raise Stop('State push rejected (another run holds newer state): ' + redact(p.stderr)[-300:])
@@ -446,7 +446,7 @@ class Job:
                 else:
                     git(WORK, 'add', '-A', '.')
                     git(WORK, '-c', 'user.name=automation', '-c', 'user.email=automation@localhost',
-                        'commit', '-q', '-m', f'{self.plan[s["index"]][0]}: implementation by session {session[:24]}')
+                        'commit', '-q', '-m', f'{self.plan[s["index"]][0]}: implementation by session {session[:24]} [skip ci]')
                     commit = git(WORK, 'rev-parse', 'HEAD')
                     try:
                         self.delta()
