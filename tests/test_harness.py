@@ -1,4 +1,5 @@
 """Fast checks of the harness and task layout. They don't compile or run any task."""
+import json
 import shutil
 import tempfile
 import unittest
@@ -6,6 +7,7 @@ from pathlib import Path
 
 from harness.backends import Completed
 from harness.grade import grade, parse_check_lines, protected_files_check
+from harness.report import merge_trials, trial_label
 from harness.task import REQUIRED_CHECKS, all_tasks, layout_problems
 
 
@@ -93,3 +95,36 @@ class GradeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MergeTrialsTest(unittest.TestCase):
+    """Trials of two models with the same number must not overwrite each other."""
+
+    def _trial(self, root: Path, upload: str, model: str | None) -> None:
+        trial = root / upload / "t" / "claude-code" / "trial-01"
+        trial.mkdir(parents=True)
+        (trial / "result.json").write_text(json.dumps(
+            {"task": "t", "agent": "claude-code", "requested_model": model}))
+        (trial / "changes.diff").write_text(f"diff from {model}\n")
+
+    def test_labels(self):
+        self.assertEqual(trial_label("claude-code", "claude-opus-5-5"), "claude-code-claude-opus-5-5")
+        self.assertEqual(trial_label("mutant:lifo", None), "mutant-lifo")
+
+    def test_each_model_gets_its_own_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dest = Path(tmp, "artifacts"), Path(tmp, "merged")
+            self._trial(src, "trial-t-0", "sonnet")
+            self._trial(src, "trial-t-10", "opus")
+            self.assertEqual(merge_trials(src, dest), 2)
+            for model in ("sonnet", "opus"):
+                diff = dest / "t" / f"claude-code-{model}" / "trial-01" / "changes.diff"
+                self.assertEqual(diff.read_text(), f"diff from {model}\n")
+
+    def test_collision_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dest = Path(tmp, "artifacts"), Path(tmp, "merged")
+            self._trial(src, "trial-t-0", "opus")
+            self._trial(src, "trial-t-1", "opus")
+            with self.assertRaises(SystemExit):
+                merge_trials(src, dest)

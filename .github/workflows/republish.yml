@@ -1,0 +1,46 @@
+name: republish-results
+
+# Merges the trial uploads of an earlier agent-runs run again and pushes them to
+# the run-results branch as a new folder. Started by committing
+# republish-request.toml to main (the workspace can't dispatch workflows).
+# Trial uploads are kept for 90 days.
+on:
+  push:
+    branches: [main]
+    paths: [republish-request.toml]
+
+permissions:
+  contents: write
+  actions: read
+
+# Same group as agent-runs, so a republish waits for a run in progress to finish.
+concurrency:
+  group: agent-runs
+
+jobs:
+  republish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - id: req
+        run: python scripts/run_request.py republish republish-request.toml >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          run-id: ${{ steps.req.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Merge trials and summarize
+        run: |
+          python scripts/run_request.py merge artifacts merged
+          python scripts/run_request.py summarize merged | tee merged/SUMMARY.txt
+          cp republish-request.toml merged/
+      - name: Push to the run-results branch
+        env:
+          REQUEST: ${{ steps.req.outputs.request }}
+          RUN_ID: ${{ steps.req.outputs.run_id }}
+        run: sh scripts/publish_results.sh merged "$(date -u +%Y%m%d-%H%M%S)-${REQUEST}-run${RUN_ID}"

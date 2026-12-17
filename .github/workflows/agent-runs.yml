@@ -80,28 +80,13 @@ jobs:
         with:
           path: artifacts
       - name: Merge trials and summarize
+        # Each trial goes to <task>/<agent-model>/trial-NN from its own result.json;
+        # the merge refuses two trials with the same place.
         run: |
-          mkdir -p merged
-          for d in artifacts/*/; do cp -r "$d". merged/; done
+          python scripts/run_request.py merge artifacts merged
           python scripts/run_request.py summarize merged | tee merged/SUMMARY.txt
+          cp run-request.toml merged/
       - name: Push to the run-results branch
         env:
           REQUEST: ${{ needs.plan.outputs.request }}
-        run: |
-          dest="$(date -u +%Y%m%d-%H%M%S)-${REQUEST}-${GITHUB_SHA::7}"
-          git config user.name "agent-runs"
-          git config user.email "agent-runs@users.noreply.github.com"
-          if git fetch --depth=1 origin run-results; then
-            git worktree add results-branch FETCH_HEAD
-            git -C results-branch checkout -B run-results
-          else
-            git worktree add --orphan -b run-results results-branch
-          fi
-          mkdir -p "results-branch/$dest"
-          cp -r merged/. "results-branch/$dest/"
-          cp run-request.toml "results-branch/$dest/"
-          git -C results-branch add -A
-          git -C results-branch commit -q -m "Results: $dest"
-          git -C results-branch push origin run-results
-          echo "Results in run-results/$dest" >> "$GITHUB_STEP_SUMMARY"
-          cat merged/SUMMARY.txt >> "$GITHUB_STEP_SUMMARY"
+        run: sh scripts/publish_results.sh merged "$(date -u +%Y%m%d-%H%M%S)-${REQUEST}-${GITHUB_SHA::7}"

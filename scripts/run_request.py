@@ -2,13 +2,16 @@
 
   python scripts/run_request.py plan REQUEST          check the request; print the trial matrix as JSON
   python scripts/run_request.py trial ENTRY_JSON DIR  run one trial (Docker backend) into DIR
-  python scripts/run_request.py summarize DIR         write summary.json for every <task>/<agent> under DIR
+  python scripts/run_request.py merge SRC DEST        put every trial under SRC into DEST/<task>/<agent-model>/
+  python scripts/run_request.py summarize DIR         write summary.json for every <task>/<agent-model> under DIR
+  python scripts/run_request.py republish REQUEST     check republish-request.toml; print run_id= and request=
 
 Keys come from ANTHROPIC_API_KEY and OPENAI_API_KEY (repository secrets).
 """
 from __future__ import annotations
 
 import json
+import re
 import sys
 import tomllib
 from pathlib import Path
@@ -17,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from harness.agents import make_agent  # noqa: E402
 from harness.backends import make_backend  # noqa: E402
-from harness.report import print_summary, summarize  # noqa: E402
+from harness.report import merge_trials, print_summary, summarize, trial_label  # noqa: E402
 from harness.run import run_trial  # noqa: E402
 from harness.task import find  # noqa: E402
 
@@ -28,7 +31,7 @@ MAX_TRIALS_PER_RUN = 10
 def plan(request_path: str) -> None:
     request = tomllib.loads(Path(request_path).read_text())
     cap = float(request.get("max_total_usd", 20))
-    entries, claude_budget = [], 0.0
+    entries, claude_budget, seen = [], 0.0, set()
     for i, run in enumerate(request.get("run", []), 1):
         task, agent = find(run["task"]), run["agent"]
         trials = int(run.get("trials", 1))
@@ -41,6 +44,10 @@ def plan(request_path: str) -> None:
             if budget is None:
                 raise SystemExit(f"run {i}: claude-code runs need max_budget_usd (per trial)")
             claude_budget += trials * float(budget)
+        key = (task.id, trial_label(agent, run.get("model")))
+        if key in seen:
+            raise SystemExit(f"run {i}: another [[run]] has the same task, agent and model; merge them")
+        seen.add(key)
         for t in range(1, trials + 1):
             entries.append({"task": task.id, "agent": agent, "trial": t, "model": run.get("model"),
                             "max_budget_usd": budget})
@@ -55,13 +62,22 @@ def trial(entry_json: str, out_dir: str) -> None:
     e = json.loads(entry_json)
     task = find(e["task"])
     agent = make_agent(e["agent"], e.get("model"), e.get("max_budget_usd"))
-    trial_dir = Path(out_dir) / task.id / e["agent"].replace(":", "-") / f"trial-{int(e['trial']):02d}"
+    trial_dir = Path(out_dir) / task.id / trial_label(e["agent"], e.get("model")) / f"trial-{int(e['trial']):02d}"
     record = run_trial(task, agent, make_backend("docker"), trial_dir)
     record["requested_model"] = e.get("model")
     (trial_dir / "result.json").write_text(json.dumps(record, indent=2))
     g = record["grade"]
-    print(f"{task.id} / {e['agent']} trial {e['trial']}: {'PASS' if g['passed'] else 'FAIL'} "
+    print(f"{task.id} / {trial_label(e['agent'], e.get('model'))} trial {e['trial']}: {'PASS' if g['passed'] else 'FAIL'} "
           f"score {g['score']:.2f}")
+
+
+def republish(request_path: str) -> None:
+    request = tomllib.loads(Path(request_path).read_text())
+    run_id, name = int(request["run_id"]), str(request["request"])
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+        raise SystemExit("request must be letters, digits, '.', '_' or '-'")
+    print(f"run_id={run_id}")
+    print(f"request={name}")
 
 
 def summarize_all(root: str) -> None:
@@ -76,7 +92,11 @@ if __name__ == "__main__":
         plan(args[0])
     elif command == "trial" and len(args) == 2:
         trial(*args)
+    elif command == "merge" and len(args) == 2:
+        print(f"merged {merge_trials(Path(args[0]), Path(args[1]))} trials")
     elif command == "summarize" and len(args) == 1:
         summarize_all(args[0])
+    elif command == "republish" and len(args) == 1:
+        republish(args[0])
     else:
         raise SystemExit(__doc__)
