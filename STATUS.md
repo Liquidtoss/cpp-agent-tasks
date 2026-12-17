@@ -4,7 +4,7 @@ Updated 2026-12-17 12:19 UTC.
 
 - Phase 1 of 11: **inventory**, step **review**
 - Approved phases: none yet
-- Model steps: 1 in 5 h (cap 6), 1 in 7 days (cap 48); $1.25 and 60,000 uncached tokens this week (cap $32.0), 0 of 1 steps measured, the rest reserved; plus 0 cache-read tokens
+- Model steps: 2 in 5 h (cap 6), 2 in 7 days (cap 48); $2.5 and 120,000 uncached tokens this week (cap $32.0), 0 of 2 steps measured, the rest reserved; plus 0 cache-read tokens
 - Next eligible: now
 - Repairs this phase: 0; consecutive errors: 0
 
