@@ -248,6 +248,23 @@ class Safety(Fixture):
         j.save()
         self.assertEqual(self.job().begin('A', self.repo)['reason'], 'paused')
 
+    def test_reported_usage_replaces_reservation(self):
+        self.job().begin('A', self.repo)
+        (cr.WORK / 'new.py').write_text('x\n')
+        usage = json.dumps({'usage': {'cost_usd': 0.99, 'input_tokens': 35, 'output_tokens': 8779,
+                                      'cache_read_tokens': 1314068, 'cache_write_tokens': 67351}})
+        self.job().finish('A', usage=usage)
+        row = self.job().s['ledger'][0]
+        self.assertEqual((row['usd'], row['tokens'], row['cache_read_tokens'], row['estimated']),
+                         (0.99, 76165, 1314068, False))
+
+    def test_malformed_usage_keeps_reservation(self):
+        self.job().begin('A', self.repo)
+        (cr.WORK / 'new.py').write_text('x\n')
+        self.job().finish('A', usage='{"cost_usd": -1}')
+        row = self.job().s['ledger'][0]
+        self.assertEqual((row['usd'], row['tokens'], row['estimated']), (1.25, 60000, True))
+
     def test_redaction(self):
         text = cr.redact('key sk-ant-api03-abcdefghijklmnop token ghp_' + 'a' * 36 + ' ok')
         self.assertNotIn('sk-ant', text)

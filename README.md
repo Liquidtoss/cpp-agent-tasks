@@ -30,11 +30,17 @@ sandbox; the cloud session itself is the isolation boundary.
 
 ## Limits
 
-At most one model step per run, 6 per 5 hours and 48 per 7 days, with an estimated
-$1.25 / 60,000 tokens reserved per step against $5 / 240k per 5 h and $32 / 1.5M per
-7 days (20% held back). These are counts of this controller's steps. A cloud session
-can't read its own token meter, so usage is the reservation, not a measurement; the
-real meter is your plan's usage page. No API key, overage or paid trial is used.
+At most one model step per run, 6 per 5 hours and 48 per 7 days, against $5 per 5 h
+and $32 per 7 days (20% held back). Each step first reserves $1.25 and 60,000 tokens.
+When the step ends, the session reads its own usage (get_session) and the controller
+replaces the reservation with the reported cost and tokens; if it can't, the
+reservation stays. Token ceilings (240k per 5 h, 1.5M per 7 days) count input, output
+and cache-write tokens. Cache reads are recorded and shown in STATUS.md but not
+counted against the token ceiling: a single Claude Code step reads over a million
+cached tokens (its system prompt and files, re-read each turn), so counting them would
+stop the workflow after one step; their price is already in the reported cost.
+These limits cover this controller only. Your plan's usage page is the real meter.
+No API key, overage or paid trial is used.
 
 Errors back off 90, 180, then 360 minutes. Three errors in a row, a fifth rejected
 repair, a failed baseline or a BLOCKED review stop automatic progress.

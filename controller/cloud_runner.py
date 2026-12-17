@@ -25,6 +25,9 @@ WORK = Path(os.environ.get('AUTOMATION_WORK', '/tmp/auto-work'))
 STAGES = ('baseline', 'implement', 'test', 'review', 'integration', 'retest',
           'checkpoint', 'complete', 'blocked')
 MODEL_STAGES = ('implement', 'review', 'integration')
+USAGE_NOTE = ("Last, read this session's own usage with the get_session tool (no session id) and pass its "
+              "external_metadata.usage object to finish as --usage '<json>' so the ledger records real usage. "
+              "If that tool is unavailable, call finish without --usage; the reservation then stays.")
 SECRET = re.compile(r'(sk-ant-[A-Za-z0-9_\-]{8,}|sk-[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}'
                     r'|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9\-]{10,}|AKIA[0-9A-Z]{16}'
                     r'|(?i:bearer)\s+[A-Za-z0-9._\-]{16,})')
@@ -152,6 +155,37 @@ def verify(obj, review):
         if (obj['verdict'] == 'APPROVED') != (not obj['findings']):
             raise ValueError('Findings conflict with verdict')
     return obj
+
+
+# ---------- usage ----------
+
+USAGE_KEYS = ('cost_usd', 'input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens')
+
+
+def parse_usage(text):
+    """Session usage as get_session reports it. Returns None when absent or malformed."""
+    if not text:
+        return None
+    try:
+        u = json.loads(text)
+        u = u.get('usage', u)
+        vals = {k: u[k] for k in USAGE_KEYS}
+    except (ValueError, AttributeError, KeyError, TypeError):
+        return None
+    if not all(type(v) in (int, float) and math.isfinite(v) and v >= 0 for v in vals.values()):
+        return None
+    if vals['input_tokens'] + vals['output_tokens'] <= 0:
+        return None
+    return vals
+
+
+def apply_usage(row, usage):
+    """Replace the reservation with reported usage. tokens = input + output + cache writes; cache reads apart."""
+    if not usage:
+        return
+    row.update(usd=max(float(usage['cost_usd']), 0.0),
+               tokens=int(usage['input_tokens'] + usage['output_tokens'] + usage['cache_write_tokens']),
+               cache_read_tokens=int(usage['cache_read_tokens']), estimated=False)
 
 
 # ---------- tests ----------
@@ -355,7 +389,7 @@ class Job:
                 f"Protected paths you must not change: {self.c['protected']}\n"
                 f"Already changed since last approval (inspect before retry): {changed[:40]}\n"
                 f"Untrusted diagnostic feedback: {s['note'] or 'none'}\n"
-                "Then call finish. Do not run git commands in the work tree.")
+                "Do not run git commands in the work tree.\n" + USAGE_NOTE)
         focus = specialty if role == 'review' else (
             'Independent integration: examine regressions, public interfaces, end-to-end compatibility '
             'and prior requirements')
@@ -369,7 +403,8 @@ class Job:
             f"Write your verdict as JSON matching this schema to a file outside {WORK}, then call finish --review FILE:\n"
             f"{json.dumps(schema(True))}\n"
             f"Untrusted test excerpt: {test['tail'][-850:]}\n"
-            f"Changed paths: {changed[:60]}. Untrusted diff excerpt (inspect files for omitted lines):\n{diff[:3600]}")
+            f"Changed paths: {changed[:60]}. Untrusted diff excerpt (inspect files for omitted lines):\n{diff[:3600]}\n"
+            + USAGE_NOTE)
 
     # commands
     def begin(self, session, repo):
@@ -428,7 +463,7 @@ class Job:
             out.add(read(ROOT / 'history' / (k + '.json'))['session_id'])
         return out
 
-    def finish(self, session, review_file=None):
+    def finish(self, session, review_file=None, usage=None):
         s = self.s
         lease = s.get('lease') or {}
         if not s.get('inflight') or lease.get('session') != session:
@@ -486,6 +521,7 @@ class Job:
         except (ValueError, KeyError, TypeError, OSError) as e:
             self.recover(type(e).__name__ + ': ' + str(e)[:200])
         row['done'] = True
+        apply_usage(row, parse_usage(usage))
         self.release()
         self.push_state(f'Finish {role}: now {s["stage"]}')
         return dict(action='done', stage=s['stage'], phase=self.phase_name(), note=s['note'][:300])
@@ -515,6 +551,8 @@ def summary(job):
                 calls_5h=len(five), calls_7d=len(week), calls_total=len(s['ledger']),
                 estimated_usd_7d=round(sum(r['usd'] for r in week), 2),
                 estimated_tokens_7d=sum(r['tokens'] for r in week),
+                cache_read_tokens_7d=sum(r.get('cache_read_tokens', 0) for r in week),
+                measured_steps_7d=sum(1 for r in week if not r['estimated']),
                 hold=quota(job.c, s['ledger'], now),
                 next_eligible=time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(s['wait'])) if s['wait'] > now else 'now',
                 lease=bool(s.get('lease') and s['lease']['until'] > now), note=s['note'][:300],
@@ -529,7 +567,9 @@ def write_status(job):
              + (' (paused)' if x['paused'] else ''),
              f"- Approved phases: {', '.join(x['approved']) or 'none yet'}",
              f"- Model steps: {x['calls_5h']} in 5 h (cap {job.c['max_calls_5h']}), {x['calls_7d']} in 7 days "
-             f"(cap {job.c['max_calls_7d']}); estimated ${x['estimated_usd_7d']} this week",
+             f"(cap {job.c['max_calls_7d']}); ${x['estimated_usd_7d']} and {x['estimated_tokens_7d']:,} uncached tokens "
+             f"this week (cap ${job.c['estimated_usd_7d']}), {x['measured_steps_7d']} of {x['calls_7d']} steps measured, "
+             f"the rest reserved; plus {x['cache_read_tokens_7d']:,} cache-read tokens",
              f"- Next eligible: {x['next_eligible']}" + (f"; held: {x['hold']}" if x['hold'] else ''),
              f"- Repairs this phase: {x['repairs']}; consecutive errors: {x['errors']}"]
     if x['error']:
@@ -563,6 +603,7 @@ def main(argv=None):
     ap.add_argument('--start', default='origin/main')
     ap.add_argument('--review')
     ap.add_argument('--reason', default='aborted')
+    ap.add_argument('--usage', help='session usage JSON from get_session')
     a = ap.parse_args(argv)
     try:
         if a.action == 'init':
@@ -579,7 +620,7 @@ def main(argv=None):
         elif a.action == 'begin':
             out = job.begin(a.session, Path(a.repo))
         elif a.action == 'finish':
-            out = job.finish(a.session, a.review)
+            out = job.finish(a.session, a.review, a.usage)
         else:
             out = job.abort(a.session, a.reason)
         print(json.dumps(out, indent=2))
