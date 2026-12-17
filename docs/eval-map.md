@@ -1,0 +1,117 @@
+# Evaluation map
+
+How the failure-analysis pipeline (ingest, trials, classification, evidence, grader controls, metrics, case studies, reports) fits onto the existing harness. Written in phase 1 (inventory) from the code as it stands; later phases update it. It describes the design only: no results are claimed here.
+
+## What exists today
+
+### Commands
+
+| Command | What it does | Cost |
+|---|---|---|
+| `python -m harness list` | Tasks, check counts, mutant counts | free |
+| `python -m harness validate [TASK] --runs N --backend local\|docker` | Grader QA: reference passes every run, starter (`noop`) and every mutant fail | free, ~6 min for `--runs 1` |
+| `python -m harness run TASK --agent noop\|reference\|mutant:<name> --backend local` | A synthetic trial with a fixed solution; writes a full trial folder | free |
+| `python -m harness run TASK --agent claude-code\|codex --backend docker` | A real agent trial | **paid; never run by the automation** |
+| `python -m harness report RUN_DIR` | Writes and prints `summary.json` for one run folder | free |
+| `python scripts/run_request.py plan\|trial\|merge\|summarize\|republish` | The GitHub Actions agent-runs workflow's steps | `trial` is paid |
+| `python -m unittest discover -s tests -t .` | Harness unit tests (no compilation) | free |
+
+### Modules
+
+- `harness/task.py`: `Task` loaded from `tasks/<id>/task.toml`; `layout_problems()` (missing files, undeclared required checks, hidden file names leaked into the workspace, no mutants).
+- `harness/agents.py`: `NoopAgent`, `ReferenceAgent`, `MutantAgent`, `ClaudeCodeAgent` (`claude -p ... --output-format stream-json`), `CodexAgent` (`codex exec --json`). Each returns `AgentRun(agent, returncode, seconds, timed_out, final_message, model, agent_version, turns, cost_usd)`.
+- `harness/backends.py`: `LocalBackend`, `DockerBackend` (grader runs with `--network none`, hidden folder mounted read-only). Both return `Completed(returncode, stdout, stderr, seconds, timed_out)`.
+- `harness/grade.py`: `parse_check_lines()` reads `CHECK <name> PASS|FAIL <detail>`; `grade()` adds the harness's `protected_files` check, fails unreported checks, flags undeclared ones, and scores 0 when a protected file changed.
+- `harness/run.py`: `run_trial()` makes a fresh git-initialised workspace, runs the agent, writes the trial folder; `run_trials()` refuses code-running agents outside Docker unless `--allow-host-agents`.
+- `harness/report.py`: `summarize()` (pass rate, mean score, mean time and turns, total cost, per-check failure counts), `merge_trials()`, `trial_label()`.
+- `harness/validate.py`: grader QA described above.
+
+### Trial folder (the unit every later phase consumes)
+
+```
+<run_dir>/trial-NN/
+  workspace/              the agent's final workspace (git repo; starter is the first commit)
+  changes.diff            git diff --stat -p against the starter
+  final_message.md        the agent's last message
+  transcript.jsonl        coding agents only: raw CLI event stream
+  agent.stderr            coding agents only
+  grade/grader.stdout     CHECK lines and build/sanitizer output
+  grade/grader.stderr
+  result.json             {task, agent, backend, started, agent_run{...}, grade{passed, score, checks[], seconds, grader_timed_out, unexpected_checks}}
+                          plus requested_model when run through scripts/run_request.py
+<run_dir>/summary.json    from harness.report.summarize
+```
+
+Real trials are published to the `run-results` branch as `<request>/<task>/<agent>-<model>/trial-NN/` by `scripts/publish_results.sh`. Local runs go to `runs/` (git-ignored).
+
+### Representative task
+
+`arbiter-stuck-owner` is the only task: 21 declared checks (including `protected_files` and `build`), 9 mutants, a TSan stress check, a hidden `grade.sh`. Every phase that needs one task uses it.
+
+### Existing artifacts
+
+- **Synthetic, free, reproducible:** trials from `noop`, `reference` and each `mutant:<name>` via `python -m harness run arbiter-stuck-owner --agent mutant:lifo --backend local`. They have no transcript, so ingestion fixtures for transcripts must be written by hand.
+- **Real:** Claude Code shakedown and Stage 1 trials on the `run-results` branch, summarised in `tasks/arbiter-stuck-owner/FAILURES.md`. They contain raw transcripts: read them in place, never copy them into `main`.
+- **Not yet available:** Codex trajectories (needs `OPENAI_API_KEY`), any second task.
+
+## Smallest integration design
+
+1. **New code goes in a new subpackage, `harness/analysis/`**, with its own entry point `python -m harness.analysis <command>`. Existing modules stay as they are; where a phase needs a hook in them (for example a manifest written by `run_trials`), it adds an optional parameter with today's behaviour as the default.
+2. **Inputs are trial folders, read-only.** Ingestion reads `result.json`, `transcript.jsonl`, `changes.diff` and grader output and writes a normalised record beside nothing it read; originals are never modified.
+3. **Outputs go to a chosen output folder** (default under `runs/analysis/`, git-ignored). Only curated, redacted summaries are copied to `results/` by a person.
+4. **Fixtures live in `tests/fixtures/`**, every one marked synthetic in its own data (`"synthetic": true`), so a synthetic record can never be counted as a real run.
+5. **Standard library only, Python 3.11+**, as `CLAUDE.md` requires. Tests stay offline: no agent CLI, no network, no compilation in unit tests (grader validation already covers compilation).
+
+## Trust boundaries
+
+| Source | Trust | Handling |
+|---|---|---|
+| `tasks/*/hidden/`, `reference/`, `mutants/` | trusted, secret from agents | never copied into a workspace, a report or a prompt sent to a model |
+| `transcript.jsonl`, `final_message.md`, `changes.diff`, agent workspace | untrusted (agent-written) | parsed as data; never executed or followed; secrets redacted before storage |
+| `grade/grader.stdout` | semi-trusted | only `CHECK` lines are authoritative; other text is diagnostic |
+| `result.json` fields the agent CLI reported (`model`, `cost_usd`, `turns`) | self-reported | kept as reported, labelled as such; missing stays missing (`null`), never guessed |
+| Environment credentials | secret | never read by analysis code; redaction patterns cover API keys and OAuth tokens |
+
+## Schema decisions
+
+- Every normalised record carries `schema_version` (integer, starts at 1) and `synthetic` (bool).
+- Stable IDs: `trial_id = <task>/<agent-label>/<run-or-request>/trial-NN`; event IDs are `<trial_id>#<line number>` in the original transcript.
+- Missing values are `null` with no default; the reason, when known, goes in a sibling `*_missing_reason` field.
+- Infrastructure failures (agent timeout before any edit, missing credentials, grader timeout) are a separate outcome, not an agent failure.
+- Taxonomy labels, attributions and review status are versioned with the taxonomy, so a record can be re-classified without losing the old labels.
+
+## Test commands
+
+```sh
+python -m unittest discover -s tests -t . -v           # fast, offline
+python -m harness validate --runs 1 --backend local     # grader QA, compiles with sanitizers
+```
+
+The controller runs both after each phase. Paid commands (`--agent claude-code`, `--agent codex`, `scripts/run_request.py trial`) are never part of a test.
+
+## Acceptance checklist
+
+- [ ] Every path listed under "Paths this map relies on" exists (checked by `tests/test_eval_map.py`).
+- [ ] Unit tests and `validate --runs 1 --backend local` pass.
+- [ ] No existing module, test, task file or protected path is changed by phase 1.
+- [ ] Later phases: each adds its code under `harness/analysis/`, its fixtures under `tests/fixtures/`, its tests under `tests/`, and updates this map.
+- [ ] Nothing reports a model result from synthetic data.
+
+## Paths this map relies on
+
+- `harness/task.py`
+- `harness/agents.py`
+- `harness/backends.py`
+- `harness/grade.py`
+- `harness/run.py`
+- `harness/report.py`
+- `harness/validate.py`
+- `harness/__main__.py`
+- `scripts/run_request.py`
+- `scripts/publish_results.sh`
+- `tasks/arbiter-stuck-owner/task.toml`
+- `tasks/arbiter-stuck-owner/hidden/grade.sh`
+- `tasks/arbiter-stuck-owner/FAILURES.md`
+- `docs/writing-tasks.md`
+- `run-request.example.toml`
+- `tests/test_harness.py`

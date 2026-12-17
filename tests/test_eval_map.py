@@ -1,0 +1,51 @@
+"""docs/eval-map.md must only rely on paths that exist, and must name the real commands."""
+import re
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+EVAL_MAP = REPO_ROOT / "docs" / "eval-map.md"
+SECTION = "## Paths this map relies on"
+
+
+def listed_paths(text: str) -> list[str]:
+    """Backticked paths in the "Paths this map relies on" bullet list."""
+    if SECTION not in text:
+        return []
+    body = text.split(SECTION, 1)[1].split("\n## ", 1)[0]
+    return re.findall(r"^- `([^`]+)`", body, flags=re.MULTILINE)
+
+
+def missing_paths(text: str, root: Path) -> list[str]:
+    return [p for p in listed_paths(text) if not (root / p).exists()]
+
+
+class EvalMapTest(unittest.TestCase):
+    def setUp(self):
+        self.text = EVAL_MAP.read_text()
+
+    def test_lists_paths(self):
+        self.assertGreaterEqual(len(listed_paths(self.text)), 5)
+
+    def test_every_listed_path_exists(self):
+        self.assertEqual(missing_paths(self.text, REPO_ROOT), [])
+
+    def test_missing_path_is_caught(self):
+        # Negative control: a fabricated path must be reported.
+        bad = self.text + "\n- `harness/does_not_exist.py`\n"
+        self.assertEqual(missing_paths(bad, REPO_ROOT), ["harness/does_not_exist.py"])
+
+    def test_no_section_lists_nothing(self):
+        self.assertEqual(listed_paths("# Empty\n"), [])
+
+    def test_names_the_test_commands(self):
+        self.assertIn("python -m unittest discover -s tests -t .", self.text)
+        self.assertIn("python -m harness validate --runs 1 --backend local", self.text)
+
+    def test_representative_task_exists(self):
+        self.assertIn("arbiter-stuck-owner", self.text)
+        self.assertTrue((REPO_ROOT / "tasks" / "arbiter-stuck-owner" / "task.toml").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()
