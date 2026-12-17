@@ -57,6 +57,17 @@ class EvalMapTest(unittest.TestCase):
         self.assertIn("<UTC stamp>-<request>-<sha7>", self.text)
         self.assertIn("<UTC stamp>-<request>-run<RUN_ID>", self.text)
 
+    def test_one_ingestion_input_list(self):
+        # The design names every ingestion input once, and grader.stdout as the grader output.
+        point = [l for l in self.text.splitlines() if l.startswith("2. **Inputs are trial folders")]
+        self.assertEqual(len(point), 1)
+        for name in ("result.json", "transcript.jsonl", "final_message.md",
+                     "changes.diff", "workspace/", "grade/grader.stdout"):
+            self.assertIn(name, point[0])
+        # Negative control: the old contradictory sentence must not come back.
+        self.assertNotIn("and `changes.diff` only", self.text)
+        self.assertNotIn("beside nothing it read", self.text)
+
 
 if __name__ == "__main__":
     unittest.main()

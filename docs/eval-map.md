@@ -44,7 +44,7 @@ How the failure-analysis pipeline (ingest, trials, classification, evidence, gra
 <run_dir>/summary.json    from harness.report.summarize
 ```
 
-Ingestion reads the agent's `workspace/` and `changes.diff` only. `grade/workspace/` is a copy made for grading and `grade/out/` holds grader output, so reading them as agent files would count every file twice.
+`grade/workspace/` is the grader's copy of the agent's files and `grade/out/` holds files the grader wrote, so neither may be read as agent files (that would count every file twice). The authoritative grader output is `grade/grader.stdout`, whose `CHECK` lines record each check.
 
 **Published layout.** Real trials are pushed to the `run-results` branch by `scripts/publish_results.sh MERGED_DIR DEST_NAME`. The top folder is the destination name, not the request name:
 
@@ -76,7 +76,7 @@ So one request can appear in several top folders (for example `20261217-104330-.
 ## Smallest integration design
 
 1. **New code goes in a new subpackage, `harness/analysis/`**, with its own entry point `python -m harness.analysis <command>`. Existing modules stay as they are; where a phase needs a hook in them (for example a manifest written by `run_trials`), it adds an optional parameter with today's behaviour as the default.
-2. **Inputs are trial folders, read-only.** Ingestion reads `result.json`, `transcript.jsonl`, `changes.diff` and grader output and writes a normalised record beside nothing it read; originals are never modified.
+2. **Inputs are trial folders, read-only.** Ingestion reads exactly these inputs of a trial: `result.json`, `transcript.jsonl` (when present), `final_message.md`, `changes.diff`, the agent's `workspace/`, and `grade/grader.stdout` as the grader output. It writes normalised records only to the output folder from point 3; trial folders are never modified.
 3. **Outputs go to a chosen output folder** (default under `runs/analysis/`, git-ignored). Only curated, redacted summaries are copied to `results/` by a person.
 4. **Fixtures live in `tests/fixtures/`**, every one marked synthetic in its own data (`"synthetic": true`), so a synthetic record can never be counted as a real run.
 5. **Standard library only, Python 3.11+**, as `CLAUDE.md` requires. Tests stay offline: no agent CLI, no network, no compilation in unit tests (grader validation already covers compilation).
