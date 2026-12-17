@@ -69,5 +69,19 @@ class EvalMapTest(unittest.TestCase):
         self.assertNotIn("beside nothing it read", self.text)
 
 
+    def test_published_trials_have_no_workspace(self):
+        # Published trials drop workspace/ (agent-runs.yml), so the map must say so.
+        self.assertIn("`workspace/` and `grade/workspace/` are absent from published trials", self.text)
+        point = [l for l in self.text.splitlines() if l.startswith("2. **Inputs are trial folders")][0]
+        self.assertIn("`workspace/` when present (optional", point)
+        self.assertIn("workspace_missing_reason", point)
+        self.assertIn("not as an infrastructure failure", point)
+        # The claim must match the workflow it cites.
+        wf = (REPO_ROOT / ".github" / "workflows" / "agent-runs.yml").read_text()
+        self.assertIn("!trials/**/workspace/**", wf)
+        # Negative control: workspace/ must not be listed as a required input.
+        self.assertNotIn("the agent's `workspace/`, and", self.text)
+
+
 if __name__ == "__main__":
     unittest.main()

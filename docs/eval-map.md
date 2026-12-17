@@ -58,8 +58,10 @@ So one request can appear in several top folders (for example `20261217-104330-.
   SUMMARY.txt                         printed summaries
   run-request.toml | republish-request.toml
   <task>/<agent-label>/summary.json   one per agent and model (scripts/run_request.py summarize)
-  <task>/<agent-label>/trial-NN/      trial folders as above
+  <task>/<agent-label>/trial-NN/      trial folders as above, minus the dropped paths below
 ```
+
+Published trials are not complete trial folders. `.github/workflows/agent-runs.yml` uploads `trials/` with `!trials/**/workspace/**`, `!trials/**/grade/out/hidden` and `!trials/**/grade/out/stress`, so **`workspace/` and `grade/workspace/` are absent from published trials** (confirmed on the `20261217-104703-...` folder), and so are `grade/out/hidden` and `grade/out/stress`. For a published trial, `changes.diff` is the only record of the agent's edits.
 
 `<agent-label>` is `harness.report.trial_label(agent, requested_model)`. Local runs go to `runs/` (git-ignored).
 
@@ -76,7 +78,7 @@ So one request can appear in several top folders (for example `20261217-104330-.
 ## Smallest integration design
 
 1. **New code goes in a new subpackage, `harness/analysis/`**, with its own entry point `python -m harness.analysis <command>`. Existing modules stay as they are; where a phase needs a hook in them (for example a manifest written by `run_trials`), it adds an optional parameter with today's behaviour as the default.
-2. **Inputs are trial folders, read-only.** Ingestion reads exactly these inputs of a trial: `result.json`, `transcript.jsonl` (when present), `final_message.md`, `changes.diff`, the agent's `workspace/`, and `grade/grader.stdout` as the grader output. It writes normalised records only to the output folder from point 3; trial folders are never modified.
+2. **Inputs are trial folders, read-only.** Ingestion reads exactly these inputs of a trial: `result.json`, `transcript.jsonl` (when present), `final_message.md`, `changes.diff` (the source of the agent's edits for real trials), the agent's `workspace/` when present (optional: published trials have none), and `grade/grader.stdout` as the grader output. An absent `workspace/` is recorded as `workspace: null` with `workspace_missing_reason: "dropped_by_publish"`, not as an infrastructure failure. It writes normalised records only to the output folder from point 3; trial folders are never modified.
 3. **Outputs go to a chosen output folder** (default under `runs/analysis/`, git-ignored). Only curated, redacted summaries are copied to `results/` by a person.
 4. **Fixtures live in `tests/fixtures/`**, every one marked synthetic in its own data (`"synthetic": true`), so a synthetic record can never be counted as a real run.
 5. **Standard library only, Python 3.11+**, as `CLAUDE.md` requires. Tests stay offline: no agent CLI, no network, no compilation in unit tests (grader validation already covers compilation).
