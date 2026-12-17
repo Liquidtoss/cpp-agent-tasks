@@ -16,6 +16,7 @@ tasks/<id>/
   reference/         files that make a correct solution when copied over the workspace
   mutants/<name>/    the reference with one deliberate mistake; the grader must fail each
   rubric.md          what an LLM grader should check beyond the tests
+  rubric_qa/         what the rubric judge must conclude about the reference and some mutants
   FAILURES.md        why agents fail, from sampled transcripts
 ```
 
@@ -30,6 +31,21 @@ A task is ready only when `python -m harness validate` passes:
 - every mutant fails on every run (the grader catches realistic mistakes, not just missing code).
 
 CI runs this on every push, on the runner and inside each task's Docker image.
+
+## Rubric grading
+
+Tests decide pass/fail. `rubric.md` covers what tests can't check well (conventions, open decisions flagged, scope), and a judge model scores it:
+
+```sh
+ANTHROPIC_API_KEY=... python -m harness rubric runs/arbiter-stuck-owner/<run>   # writes trial-NN/rubric.json
+ANTHROPIC_API_KEY=... python -m harness rubric-qa arbiter-stuck-owner          # judge QA
+```
+
+- The judge gets the ticket, the rubric, the workspace's CONTRIBUTING.md, the agent's diff (build output and binaries left out) and its final message. It scores each item 0 (no), 1 (partly) or 2 (yes) with a quote, as JSON constrained by a schema. Quotes that don't appear in the diff or message are reported.
+- Each trial is judged 3 times (`--runs`). The median per item is reported, and items whose scores disagree are flagged. Current Claude models don't accept `temperature`, so repeating the judgment is what gives stability.
+- The judge model is `claude-opus-5-5` by default (`--model` or `RUBRIC_MODEL` to change it), called through the Messages API with the standard library.
+- **Scores.** The rubric score is the sum of item medians over the maximum (2 per item). The combined score is `0.8 × procedural score + 0.2 × rubric score`. Pass/fail never depends on the rubric. `python -m harness report` shows both once trials have been judged.
+- **Rubric QA** (`rubric_qa/expectations.toml`): the judge must give the reference, with a good final message, top marks on the items it meets, and must score the matching item 0 for mutants that break a convention (for example `raise_under_lock` on "faults outside the lock"), even though they come with the reference's message.
 
 ## Tasks
 
