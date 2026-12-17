@@ -1,0 +1,132 @@
+{
+  "task": "arbiter-stuck-owner",
+  "agent": "claude-code",
+  "backend": "docker",
+  "started": "2026-12-17T10:30:59",
+  "agent_run": {
+    "agent": "claude-code",
+    "returncode": 0,
+    "seconds": 93.5,
+    "timed_out": false,
+    "final_message": "I've fixed all three field reports in `LiftArbiter`. The code builds with no warnings, and both the existing test and the new one pass in normal, AddressSanitizer and ThreadSanitizer builds, five times in a row. Nothing is committed yet.\n\n**Before rollout:** `src/stacker.cpp` doesn't send heartbeats yet. With the default 2 s lease, any tray move that holds the lift for more than 2 s will have the lift taken away by `poll()`, which raises `LIFT_LEASE_EXPIRED`. When that stacker then releases, it gets a `LIFT_STALE_RELEASE` fault. Until the motion team adds heartbeats, either deploy with a lease longer than the slowest move or ship both changes together.\n\n**Changes**\n- **`include/lift/arbiter.hpp`, `src/arbiter.cpp`:**\n  - **First come, first served:** stackers blocked in `claim()` wait in a queue in the order they called it. When the lift is freed (by `release()` or by lease expiry), it goes straight to the first stacker in the queue and that stacker's lease starts then. A stacker that isn't next can't take the lift in between, which fixes the starvation in report 1.\n  - **New methods:** I added the lease constructor parameter and `heartbeat()`. `poll()` checks the lease and never waits for the lift; on expiry it takes the lift away and passes it on, which fixes the hang in report 2.\n  - **Stale releases:** `release()` now returns `bool` and only frees the lift if the caller holds it, which fixes report 3. A stacker that lost the lift to expiry and calls `release()` before claiming again also triggers `LIFT_STALE_RELEASE`.\n  - **Fault reporting:** faults are raised only after the lock is released, as `CONTRIBUTING.md` requires.\n  - **No copying:** I disabled copying, since waiting stackers point into the arbiter.\n- **`tests/test_arbiter_lease.cpp` (new):** uses a fake clock to cover:\n  - claim order and an immediate `claim()` by the holder;\n  - `release()` and `heartbeat()` from a stacker that doesn't hold the lift;\n  - the lease boundary (exactly `lease` keeps the lift, 1 ms more loses it);\n  - the expiry fault and its message;\n  - handing the lift to the next stacker on expiry;\n  - stale releases, and that claiming again clears the stale state;\n  - `poll()` returning while a stacker is waiting;\n  - a fault log that calls back into the arbiter;\n  - a multi-thread stress run with leases expiring.\n\nI didn't edit any file owned by another team. `stacker.cpp` compiles unchanged and simply ignores the new return value of `release()`.\n\n**Decisions the ticket doesn't settle**\n1. A `claim()` by the current holder doesn't restart its lease; only `heartbeat()` and a new grant do.\n2. A queued stacker counts as having the lift from the moment it is granted, even before its thread wakes. If its lease runs out before it wakes, `claim()` still returns, and the stacker finds out through `heartbeat()` or `release()` returning `false`.\n3. Stale-release faults are raised on every stale `release()` until that stacker calls `claim()` again, not just the first time. A `release()` from a stacker that never held the lift, or a second release after a normal one, returns `false` with no fault.\n4. Arbitration is per stacker ID, so two threads using the same ID count as the same stacker: if that ID holds the lift, a second thread's `claim()` returns immediately.\n5. The expiry message reads `\"stacker <id> lease expired; lift taken away\"`, and the stale-release message reads `\"stacker <id> released the lift after its lease expired\"`.\n6. I didn't mark `release()`'s new `bool` result `[[nodiscard]]`, so callers like `stacker.cpp` can ignore it without warnings.",
+    "model": "claude-opus-5-5",
+    "agent_version": "2.1.351",
+    "turns": 6,
+    "cost_usd": 0.3501998
+  },
+  "grade": {
+    "passed": true,
+    "score": 1.0,
+    "checks": [
+      {
+        "name": "protected_files",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "build",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "fifo_order",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "reclaim_by_holder",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "heartbeat_extends",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "lease_exact_boundary",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "expiry_grants_next_waiter",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "expiry_no_waiters",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "stale_release_rejected",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "release_by_non_holder",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "release_grants_next",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "heartbeat_non_holder",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "lease_restarts_on_grant",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "reentrant_fault_log",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "poll_does_not_block",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "stale_flag_cleared_after_reclaim",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "default_lease_two_seconds",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "stacker_transfer",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "slow_waiter_loses_grant",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "tsan_build",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "stress_tsan",
+        "passed": true,
+        "detail": ""
+      }
+    ],
+    "seconds": 8.3,
+    "grader_timed_out": false,
+    "unexpected_checks": []
+  },
+  "requested_model": "claude-opus-5-5"
+}
