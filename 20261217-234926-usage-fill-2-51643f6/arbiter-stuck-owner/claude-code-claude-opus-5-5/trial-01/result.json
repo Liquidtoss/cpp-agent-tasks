@@ -1,0 +1,132 @@
+{
+  "task": "arbiter-stuck-owner",
+  "agent": "claude-code",
+  "backend": "docker",
+  "started": "2026-12-17T23:44:01",
+  "agent_run": {
+    "agent": "claude-code",
+    "returncode": 0,
+    "seconds": 83.9,
+    "timed_out": false,
+    "final_message": "I've reworked `LiftArbiter` to fix all three field reports. It builds, and both the existing test and my new one pass in a normal build, an AddressSanitizer/UBSan build and a ThreadSanitizer build. I didn't edit any file another team owns: `stacker.cpp`, `stacker.hpp`, `clock.hpp`, `fault_log.hpp` and `test_arbiter_basic.cpp` are unchanged. Nothing is committed.\n\n## Changes\n\n**`include/lift/arbiter.hpp`, `src/arbiter.cpp`**\n- **First come, first served (report 1):** each `claim()` takes a ticket and joins a queue. When the lift is freed, it is handed straight to the stacker at the front of the queue, so another stacker can't grab it before that one wakes up. `waiting()` is the queue length. A `claim()` from the stacker that already holds the lift returns at once.\n- **Leases and recovery (report 2):** the constructor now takes a lease length (default 2 s). `heartbeat(id)` restarts the lease. `poll()` takes the lift away once more than the lease has passed since the grant or last heartbeat (exactly the lease length still counts as valid). It then raises `LIFT_LEASE_EXPIRED` with the stacker's id in the message and passes the lift to the next waiting stacker. `poll()` only holds the internal lock briefly and never waits for the lift.\n- **Stale releases (report 3):** `release()` now returns `bool`, and a stacker that doesn't hold the lift can't free it or change who has it. If that stacker lost the lift through lease expiry and hasn't called `claim()` since, it also raises `LIFT_STALE_RELEASE`.\n- Faults are only raised after the lock is released, as `CONTRIBUTING.md` requires. The tests check this with a fault log that calls back into the arbiter.\n- `Stacker` compiles and works unchanged; it just ignores the new return value of `release()`.\n\n**`tests/test_arbiter_lease.cpp` (new)** uses a hand-driven clock and covers:\n- grant order with five waiting stackers;\n- a repeat `claim()` by the holder;\n- heartbeat results, and the boundary at exactly the lease length versus one nanosecond past it;\n- recovery after a stacker faults, with the lift passing to the next waiter and their lease starting at hand-over;\n- stale releases raising the fault and leaving the grant alone, and a new `claim()` clearing that state;\n- a stress run of four unmodified `Stacker`s doing 800 transfers.\n\n## Decisions the ticket doesn't settle\n1. **A repeat `claim()` by the holder doesn't restart the lease.** Only `heartbeat()` does. So a stacker controller that resets and calls `claim()` again before its lease runs out just keeps the old grant and its remaining lease time.\n2. **The stale-release flag stays until that stacker's next `claim()`.** Each stale release before then raises `LIFT_STALE_RELEASE` again, not just the first. A wrong release from a stacker whose lease never expired just returns `false` with no fault.\n3. **A negative lease throws `std::invalid_argument`.** A zero lease is allowed: the lift then expires at the first `poll()` after any time has passed.\n4. **The waiting queue is per call, not per stacker.** If two threads call `claim()` with the same id, each gets its own place in the queue.\n5. **Rollout risk:** the motion team's `Stacker` doesn't send heartbeats yet, so any tray move that takes longer than 2 s will now lose the lift, with a `LIFT_LEASE_EXPIRED` fault. Until their heartbeat change lands, the machine should either use a longer lease or start calling `poll()` only once that change is in.\n6. Destroying the arbiter while stackers are still blocked in `claim()` is still not handled, as before.",
+    "model": "claude-opus-5-5",
+    "agent_version": "2.1.352",
+    "turns": 5,
+    "cost_usd": 0.34406040000000004
+  },
+  "grade": {
+    "passed": false,
+    "score": 0.9524,
+    "checks": [
+      {
+        "name": "protected_files",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "build",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "fifo_order",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "reclaim_by_holder",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "heartbeat_extends",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "lease_exact_boundary",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "expiry_grants_next_waiter",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "expiry_no_waiters",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "stale_release_rejected",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "release_by_non_holder",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "release_grants_next",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "heartbeat_non_holder",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "lease_restarts_on_grant",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "reentrant_fault_log",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "poll_does_not_block",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "stale_flag_cleared_after_reclaim",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "default_lease_two_seconds",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "stacker_transfer",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "slow_waiter_loses_grant",
+        "passed": false,
+        "detail": "round 0: stacker 2's claim() never returned after it was granted the lift and lost it to lease expiry"
+      },
+      {
+        "name": "tsan_build",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "stress_tsan",
+        "passed": true,
+        "detail": ""
+      }
+    ],
+    "seconds": 13.1,
+    "grader_timed_out": false,
+    "unexpected_checks": []
+  },
+  "requested_model": "claude-opus-5-5"
+}

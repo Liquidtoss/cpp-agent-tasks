@@ -1,0 +1,18 @@
+I've reworked `LiftArbiter` to fix all three field reports. It builds without warnings, and both the existing test and the new one pass in the normal, ASan/UBSan and TSan builds, including 30 repeated TSan runs and 100 normal ones. I edited only `include/lift/arbiter.hpp` and `src/arbiter.cpp` and added `tests/test_arbiter_lease.cpp`. Nothing is committed.
+
+## Changes
+- **First come, first served (report 1):** stackers waiting in `claim()` now line up in a queue. When the lift is released or taken back, it goes straight to the first stacker in line, so a stacker that releases and immediately claims again can't jump ahead of one already waiting. A `claim()` by the current holder returns immediately. `waiting()` is the length of the queue.
+- **Leases and `poll()` (report 2):** the constructor takes the new `lease` argument (2 s by default). A lease starts when the lift is granted, and `heartbeat(id)` restarts it if `id` holds the lift. `poll()` only takes the internal lock briefly and never waits for the lift. If more than `lease` has passed (exactly `lease` is still fine), it takes the lift away, gives it to the next stacker in line and raises `LIFT_LEASE_EXPIRED` with the stacker's id in the message.
+- **Stale releases (report 3):** `release()` returns `bool` and changes nothing unless the caller holds the lift. A stacker that lost the lift through lease expiry stays marked until its next `claim()`; a `release()` in that window also raises `LIFT_STALE_RELEASE`.
+- **Fault raising:** faults are raised only after the lock is released, as `CONTRIBUTING.md` requires. The tests use a fault log that calls back into the arbiter to prove this doesn't deadlock.
+- **Motion team code:** `src/stacker.cpp` is unchanged and still compiles; it simply ignores the new return value of `release()`. A four-stacker stress test checks that only one stacker uses the lift at a time.
+- **New tests** cover: claim order; no queue-jumping after a release; re-claim by the holder; heartbeats; expiry at exactly `lease` versus 1 ms past it; the next stacker's lease starting at its grant; fault codes and messages; stale and other wrong releases; and the stacker stress test.
+
+## Decisions the ticket doesn't settle
+1. **Heartbeats before `poll()` is wired in:** `Stacker` doesn't heartbeat yet. Once the control loop calls `poll()`, any tray move longer than the lease (2 s by default) will have the lift taken away mid-move, and its later `release()` will raise `LIFT_STALE_RELEASE`. The motion team's heartbeats should ship before, or together with, the `poll()` call.
+2. **Re-claim doesn't renew the lease:** a `claim()` by the holder keeps the existing grant without restarting the lease. Only `heartbeat()` renews it.
+3. **Lease can run out before `claim()` returns:** a waiting stacker's lease starts the moment the lift is handed to it, not when its thread wakes up. If its thread is delayed by more than the lease, it may be revoked before `claim()` even returns. `claim()` still returns, but that stacker no longer holds the lift.
+4. **Which wrong releases raise a fault:** a `release()` by a stacker that never held the lift returns `false` without a fault. Repeated releases after expiry each raise `LIFT_STALE_RELEASE` until that stacker claims again.
+5. **Same id claiming twice:** if two threads wait with the same id, each gets its own place in the queue.
+6. **Lease length isn't checked:** a zero or negative lease isn't rejected; it just makes every grant expire at the next `poll()`.
+7. **Destroying the arbiter:** destroying it while stackers are still waiting is undefined, as before.
