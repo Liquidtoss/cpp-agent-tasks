@@ -70,10 +70,11 @@ class _CliAgent:
     env_keys: tuple[str, ...] = ()
 
     def _env(self) -> dict[str, str]:
-        missing = [k for k in self.env_keys if not os.environ.get(k)]
-        if missing:
-            raise SystemExit(f"{self.name} needs {', '.join(missing)} in the environment")
-        return {k: os.environ[k] for k in self.env_keys}
+        """Pass on the first credential that is set; env_keys lists the accepted ones."""
+        for key in self.env_keys:
+            if os.environ.get(key):
+                return {key: os.environ[key]}
+        raise SystemExit(f"{self.name} needs one of {', '.join(self.env_keys)} in the environment")
 
     def _finish(self, run: Completed, log_dir: Path, final: str) -> AgentRun:
         (log_dir / "transcript.jsonl").write_text(run.stdout)
@@ -83,7 +84,8 @@ class _CliAgent:
 
 class ClaudeCodeAgent(_CliAgent):
     name = "claude-code"
-    env_keys = ("ANTHROPIC_API_KEY",)
+    # A subscription token from `claude setup-token` (Pro, Max, Team, Enterprise) or an API key.
+    env_keys = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY")
 
     def __init__(self, model: str | None = None, max_budget_usd: float | None = None):
         self.model = model

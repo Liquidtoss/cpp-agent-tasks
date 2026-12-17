@@ -56,7 +56,7 @@ Each trial keeps the transcript, the agent's final message, a diff of its change
 
 ### Agent runs on GitHub Actions
 
-With the repository secrets `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` set, committing a `run-request.toml` (see `run-request.example.toml`) to `main` starts the `agent-runs` workflow. It runs one job per trial in Docker, caps Claude Code spend per trial and per request, and pushes transcripts, diffs, grades and summaries to the `run-results` branch.
+With the repository secret `CLAUDE_CODE_OAUTH_TOKEN` (a Claude subscription token from `claude setup-token`) or `ANTHROPIC_API_KEY`, plus `OPENAI_API_KEY` for Codex, committing a `run-request.toml` (see `run-request.example.toml`) to `main` starts the `agent-runs` workflow. It runs one job per trial in Docker, caps Claude Code spend per trial and per request, and pushes transcripts, diffs, grades and summaries to the `run-results` branch.
 
 ThreadSanitizer needs `sudo sysctl vm.mmap_rnd_bits=28` on recent Linux kernels.
 
