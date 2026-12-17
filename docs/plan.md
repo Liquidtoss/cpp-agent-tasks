@@ -10,15 +10,16 @@ The roadmap for cpp-agent-tasks: a benchmark of 25 take-home-sized C++ systems t
 
 ## Stage 0: GitHub and CI
 
-- [ ] Create `Liquidtoss/cpp-agent-tasks` (private) and push `main`.
-- [ ] CI is green: the `validate` job (on the runner) and the `validate-docker` job (in the task image).
+- [x] Create `Liquidtoss/cpp-agent-tasks` (private) and push `main`.
+- [x] CI is green: the `validate` job (on the runner) and the `validate-docker` job (in the task image).
 - [ ] The agent image (`harness/images/agents.Dockerfile`) builds, and `claude --version` and `codex --version` work inside it when run as the host user. (Claude Code refuses `--dangerously-skip-permissions` as root; the harness runs containers with the host's uid.)
 
 Done when CI is green on `main` and the agent image builds.
 
 ## Stage 1: First agent runs on task 1
 
-- [ ] Shakedown: 2 trials each of `claude-code` and `codex` on `arbiter-stuck-owner` with the Docker backend. Check that each trial saves the transcript, the final message, the diff and the grade. Fix the harness where it doesn't.
+- [x] Agent runs on GitHub Actions: `.github/workflows/agent-runs.yml` runs `run-request.toml` (one job per trial) and pushes results to the `run-results` branch. Needs the repository secrets `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`.
+- [ ] Shakedown: 2 trials each of `claude-code` and `codex` on `arbiter-stuck-owner` with the Docker backend (start from `run-request.example.toml`). Check that each trial saves the transcript, the final message, the diff and the grade. Fix the harness where it doesn't.
 - [ ] 10 trials per agent. Record the model and CLI version in each result.
 - [ ] `tasks/arbiter-stuck-owner/FAILURES.md`: the results table; each failure mode, how often it occurred, and a transcript excerpt; and for each mode, whether it's a model limitation or a flaw in the task. Fix task flaws and note the fix.
 - [ ] If an agent passes 8 or more of 10, make the task harder (add a source of difficulty), re-validate, and keep the earlier results labelled with the old version.

@@ -117,11 +117,16 @@ class CodexAgent(_CliAgent):
         self.model = model
 
     def solve(self, task: Task, workspace: Path, backend, log_dir: Path) -> AgentRun:
-        argv = ["codex", "exec", "--json", "--sandbox", "workspace-write", "--skip-git-repo-check",
-                "-o", self._last_message]
+        # The container is the sandbox: Codex's own sandbox can't start inside one.
+        # `codex exec` needs a stored login, so log in from OPENAI_API_KEY first.
+        exec_args = ["--json", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check",
+                     "-o", self._last_message]
         if self.model:
-            argv += ["-m", self.model]
-        argv.append(task.prompt())
+            exec_args += ["-m", self.model]
+        exec_args.append(task.prompt())
+        script = ('printenv OPENAI_API_KEY | codex login --with-api-key >/dev/null 2>&1 || '
+                  '{ echo "codex login failed" >&2; exit 97; }; exec codex exec "$@"')
+        argv = ["sh", "-c", script, "codex", *exec_args]
         run = backend.run_agent(task, argv, workspace, self._env(), timeout=task.time_limit_minutes * 60)
         last = workspace / self._last_message
         final = last.read_text() if last.is_file() else ""

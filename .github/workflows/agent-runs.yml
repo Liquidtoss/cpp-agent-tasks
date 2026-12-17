@@ -1,0 +1,106 @@
+name: agent-runs
+
+# Runs coding agents on tasks as described in run-request.toml, one job per
+# trial, then pushes transcripts, diffs, grades and summaries to the
+# run-results branch.
+on:
+  push:
+    branches: [main]
+    paths: [run-request.toml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: agent-runs
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      request: ${{ steps.plan.outputs.request }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - id: plan
+        run: |
+          echo "matrix=$(python scripts/run_request.py plan run-request.toml)" >> "$GITHUB_OUTPUT"
+          echo "request=$(python -c 'import tomllib;print(tomllib.load(open("run-request.toml","rb")).get("request","run"))')" >> "$GITHUB_OUTPUT"
+
+  trial:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Allow ThreadSanitizer on this kernel
+        run: sudo sysctl vm.mmap_rnd_bits=28
+      - name: Run one trial
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ENTRY: ${{ toJSON(matrix) }}
+        run: python scripts/run_request.py trial "$ENTRY" trials
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trial-${{ matrix.task }}-${{ strategy.job-index }}
+          # Keep transcripts, diffs, grades and grader logs; drop workspaces and binaries.
+          path: |
+            trials/
+            !trials/**/workspace/**
+            !trials/**/grade/out/hidden
+            !trials/**/grade/out/stress
+          if-no-files-found: warn
+
+  publish:
+    needs: [plan, trial]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Merge trials and summarize
+        run: |
+          mkdir -p merged
+          for d in artifacts/*/; do cp -r "$d". merged/; done
+          python scripts/run_request.py summarize merged | tee merged/SUMMARY.txt
+      - name: Push to the run-results branch
+        env:
+          REQUEST: ${{ needs.plan.outputs.request }}
+        run: |
+          dest="$(date -u +%Y%m%d-%H%M%S)-${REQUEST}-${GITHUB_SHA::7}"
+          git config user.name "agent-runs"
+          git config user.email "agent-runs@users.noreply.github.com"
+          if git fetch --depth=1 origin run-results; then
+            git worktree add results-branch FETCH_HEAD
+            git -C results-branch checkout -B run-results
+          else
+            git worktree add --orphan -b run-results results-branch
+          fi
+          mkdir -p "results-branch/$dest"
+          cp -r merged/. "results-branch/$dest/"
+          cp run-request.toml "results-branch/$dest/"
+          git -C results-branch add -A
+          git -C results-branch commit -q -m "Results: $dest"
+          git -C results-branch push origin run-results
+          echo "Results in run-results/$dest" >> "$GITHUB_STEP_SUMMARY"
+          cat merged/SUMMARY.txt >> "$GITHUB_STEP_SUMMARY"
