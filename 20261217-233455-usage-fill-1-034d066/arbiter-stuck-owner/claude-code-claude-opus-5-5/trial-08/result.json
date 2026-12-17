@@ -1,0 +1,132 @@
+{
+  "task": "arbiter-stuck-owner",
+  "agent": "claude-code",
+  "backend": "docker",
+  "started": "2026-12-17T23:30:49",
+  "agent_run": {
+    "agent": "claude-code",
+    "returncode": 0,
+    "seconds": 100.3,
+    "timed_out": false,
+    "final_message": "I made all five required changes. The code builds without warnings, and both the existing test and the new one pass in the normal, AddressSanitizer and ThreadSanitizer builds. I only changed `include/lift/arbiter.hpp` and `src/arbiter.cpp`, and added `tests/test_arbiter_lease.cpp`. I didn't touch any file another team owns, and nothing is committed.\n\n## Changes\n- **First come, first served (report 1):** `claim()` used to let every blocked stacker race for the lift. Now blocked `claim()` calls wait in a queue in the order they started. When the lift is freed (by `release()` or `poll()`), the arbiter gives it straight to the first in line, so a new `claim()` can't take it first. A `claim()` from the current holder returns immediately.\n- **Leases and `heartbeat()`:** the constructor takes `lease` (default 2 s). A lease starts when the lift is granted, and `heartbeat(id)` restarts it if `id` holds the lift.\n- **Recovery with `poll()` (report 2):** if more than `lease` has passed, `poll()` takes the lift from the holder, raises `LIFT_LEASE_EXPIRED` (\"stacker N lost the lift: no heartbeat for more than X ms\") and hands the lift to the next waiting stacker. It only holds the lock briefly and never waits for the lift.\n- **Release check (report 3):** `release()` now returns `bool`. A stacker that doesn't hold the lift can no longer free it; the call returns `false` and the grant stays as it was. If that stacker lost the lift through lease expiry and hasn't called `claim()` since, it also raises `LIFT_STALE_RELEASE`.\n- As `CONTRIBUTING.md` requires, faults are raised only after the lock is released. The tests use a fault log that calls back into `holder()` and `waiting()` to confirm this doesn't deadlock.\n- **Tests:** the new file covers serving order, handing the lift to the next waiter on release, a repeated `claim()` by the holder, releases by a stacker that doesn't hold the lift, the lease boundary (exactly `lease` keeps the lift, 1 ms more loses it), recovery after a stacker fault, stale-release faults, a zero lease, and six stackers \u00d7 200 transfers checking that two stackers never use the lift at once.\n\n## Decisions the ticket doesn't settle\n1. **The motion team's code has no heartbeats yet.** `Stacker::transfer_tray` never calls `heartbeat()`, so any tray move longer than the lease (2 s by default) will now lose the lift with a `LIFT_LEASE_EXPIRED` fault. Its later `release()` will then return `false` and raise `LIFT_STALE_RELEASE`, which `Stacker` ignores. Until the motion team adds heartbeats, either use a lease longer than the slowest move or hold this back. **This needs coordinating before rollout.**\n2. **A repeated `claim()` by the holder doesn't restart the lease.** Only `heartbeat()` does.\n3. **A `claim()` clears the \"stale\" state** for that stacker, even if the claim is still waiting.\n4. **A stale release raises the fault every time** it happens, until that stacker calls `claim()` again.\n5. **`waiting()` counts only stackers not yet granted the lift.** A stacker that has been granted the lift but whose `claim()` hasn't returned yet counts as the holder, not as waiting.\n6. **A lease can run out before the stacker notices it was granted.** If `poll()` expires the lease before the granted stacker's thread wakes up, its `claim()` still returns but it no longer holds the lift. Its next `heartbeat()` returns `false` and its `release()` reports a stale release.\n7. **A zero or negative `lease` throws `std::invalid_argument`** from the constructor.\n8. **Holding the lift is tracked per `StackerId`, not per thread.** Two threads using the same id would share one grant.\n9. **Several waiters wake on each hand-off, but only the stacker given the lift continues.** This is fine for a handful of stackers.\n\nThere's an untracked `build/` directory from the test run that you can delete or add to `.gitignore`.",
+    "model": "claude-opus-5-5",
+    "agent_version": "2.1.352",
+    "turns": 5,
+    "cost_usd": 0.37306599999999995
+  },
+  "grade": {
+    "passed": true,
+    "score": 1.0,
+    "checks": [
+      {
+        "name": "protected_files",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "build",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "fifo_order",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "reclaim_by_holder",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "heartbeat_extends",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "lease_exact_boundary",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "expiry_grants_next_waiter",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "expiry_no_waiters",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "stale_release_rejected",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "release_by_non_holder",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "release_grants_next",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "heartbeat_non_holder",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "lease_restarts_on_grant",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "reentrant_fault_log",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "poll_does_not_block",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "stale_flag_cleared_after_reclaim",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "default_lease_two_seconds",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "stacker_transfer",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "slow_waiter_loses_grant",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "tsan_build",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "stress_tsan",
+        "passed": true,
+        "detail": ""
+      }
+    ],
+    "seconds": 8.5,
+    "grader_timed_out": false,
+    "unexpected_checks": []
+  },
+  "requested_model": "claude-opus-5-5"
+}

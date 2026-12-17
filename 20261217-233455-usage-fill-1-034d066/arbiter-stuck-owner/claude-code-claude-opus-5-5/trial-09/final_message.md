@@ -1,0 +1,19 @@
+I've made the changes to `LiftArbiter` for LIFT-214. The code builds without warnings, and both the existing test and the new one pass in the normal build and under both sanitizer builds (AddressSanitizer/UndefinedBehaviorSanitizer and ThreadSanitizer). I also ran the new test 20 more times under ThreadSanitizer with no failures. I only changed `include/lift/arbiter.hpp` and `src/arbiter.cpp` and added one test file; no file owned by another team was touched, and `src/stacker.cpp` builds and works unchanged. Nothing is committed yet.
+
+**Changes**
+- **First come, first served:** each `claim()` takes a ticket and joins a queue. When the lift is freed by `release()` or taken away by `poll()`, it goes straight to the stacker at the front of the queue. A stacker that claims later can't get ahead of it, which fixes the starvation in report 1. A `claim()` by the current holder returns immediately.
+- **Leases:** the constructor takes a lease length (default 2 s). The lease starts when the lift is granted. `heartbeat(id)` restarts it and returns `true` only for the holder.
+- **Recovery:** `poll()` only takes the lock briefly and never waits for the lift. If more than the lease has passed (exactly the lease is still valid), it takes the lift away, gives it to the next waiting stacker if there is one, and then raises `LIFT_LEASE_EXPIRED` naming the stacker. This fixes the hang in report 2.
+- **Stale releases:** `release()` returns `bool` and does nothing unless the caller holds the lift, which fixes report 3. If the caller lost the lift through lease expiry and hasn't claimed since, it also raises `LIFT_STALE_RELEASE`.
+- **Faults:** both faults are raised after the lock is released, as `CONTRIBUTING.md` requires. The test's fault log calls `holder()` from inside `raise()` to check this doesn't deadlock.
+- **Tests:** `tests/test_arbiter_lease.cpp` uses a fake clock. It covers serving order with 4 waiters, no overtaking, a repeated claim by the holder, heartbeats, the exact-lease boundary, expiry with and without waiters, stale and ordinary wrong releases, recovery of a line with a faulted holder, and a waiter whose lift is taken away before its thread wakes.
+
+**Decisions the ticket doesn't settle**
+1. **Repeated `claim()` by the holder doesn't restart the lease.** Only `heartbeat()` does.
+2. **"Granted" means handed to the front of the queue.** The lift is assigned and the lease starts while the waiting thread is still waking, so `holder()` shows the new stacker right away. If the lease runs out before that thread wakes, its `claim()` still returns, but it no longer holds the lift and its later `release()` counts as stale.
+3. **`waiting()` counts stackers still queued for the lift.** A stacker that has been granted the lift but whose thread hasn't woken yet isn't counted.
+4. **Stale state:** every stale `release()` raises the fault until that stacker calls `claim()` again. A `release()` from a stacker that never lost the lift through expiry just returns `false`, with no fault.
+5. **Same stacker ID from two threads:** if two threads claim with the same ID at once, they queue separately. I assumed each stacker runs on a single thread.
+6. **Fault text:** "Stacker N held the lift past its lease; lift taken away" and "Stacker N released the lift after its lease had expired; release ignored".
+
+**Before rollout:** `Stacker::transfer_tray` doesn't send heartbeats yet. Once the control loop calls `poll()`, any tray move that holds the lift for more than 2 s will lose the lift partway through and raise `LIFT_LEASE_EXPIRED`. Either the motion team's heartbeat change goes in first, or the lease needs to be set longer than the slowest move until it does.
