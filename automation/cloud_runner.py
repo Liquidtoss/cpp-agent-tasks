@@ -114,6 +114,14 @@ def quota(c, ledger, now):
     return ''
 
 
+def hold_until(c, ledger, now):
+    """Earliest time a held model step becomes admissible, as rows age out of their windows."""
+    for t in sorted(r['at'] + period for r in ledger for period in (18000, 604800) if r['at'] + period > now):
+        if not quota(c, ledger, t):
+            return t
+    return now
+
+
 def validate_policy(c):
     if not 0 <= c['reserve_fraction'] < 1:
         raise Stop('reserve_fraction')
@@ -572,7 +580,9 @@ def write_status(job):
              f"(cap {job.c['max_calls_7d']}); ${x['estimated_usd_7d']} and {x['estimated_tokens_7d']:,} uncached tokens "
              f"this week (cap ${job.c['estimated_usd_7d']}), {x['measured_steps_7d']} of {x['calls_7d']} steps measured, "
              f"the rest reserved; plus {x['cache_read_tokens_7d']:,} cache-read tokens",
-             f"- Next eligible: {x['next_eligible']}" + (f"; held: {x['hold']}" if x['hold'] else ''),
+             f"- Next eligible: {x['next_eligible']}" + (f"; held: {x['hold']} until about "
+             + time.strftime('%H:%M UTC', time.gmtime(hold_until(job.c, job.s['ledger'], job.now())))
+             if x['hold'] else ''),
              f"- Repairs this phase: {x['repairs']}; consecutive errors: {x['errors']}"]
     if x['error']:
         lines.append(f"- Last error: {x['error']}")

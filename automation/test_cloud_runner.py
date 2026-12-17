@@ -218,6 +218,8 @@ class Safety(Fixture):
         cr.save(self.state / 'state.json', s)
         out = self.job().begin('A', self.repo)
         self.assertEqual(out['reason'], '5h calls allowance held')
+        self.assertEqual(cr.hold_until(self.job().c, s['ledger'], self.clock.t), self.clock.t - 60 + 18000)
+        self.assertIn('held: 5h calls allowance held until about', (self.state / 'STATUS.md').read_text())
 
     def test_frozen_policy_cannot_change(self):
         p = self.state / 'policy.json'
