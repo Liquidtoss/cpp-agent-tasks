@@ -634,7 +634,7 @@ def ingest(roots: list[Path], sources: list[str | None] | None = None) -> dict:
     for root, given in zip(roots, sources):
         root = Path(root)
         if not root.is_dir():
-            skipped.append({"path": str(root), "reason": "not_a_directory"})
+            skipped.append({"path": Redactor().text(str(root)), "reason": "not_a_directory"})
             continue
         source = source_id(root, given)
         request, request_missing = load_request(root.resolve(), Redactor())

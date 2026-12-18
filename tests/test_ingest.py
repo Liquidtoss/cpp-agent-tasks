@@ -52,6 +52,13 @@ def fake_secrets() -> dict[str, str]:
         "gitlab": "gl" + "pat-" + tail[:20],
         "huggingface": "h" + "f_" + tail + "Ab",
         "npm": "np" + "m_" + tail + "Abcd",
+        "private_key_name": "SSH_PRIVATE_KEY=" + "plain" + tail,
+        "encryption_key_name": "ENCRYPTION_KEY=" + "plain" + tail,
+        "db_pass": "DB_PASS=" + "plain" + tail,
+        "mysql_pwd": "MYSQL_PWD=" + "plain" + tail,
+        "gpg_passphrase": "GPG_PASSPHRASE=" + "plain" + tail,
+        "cookie": "Cookie: session=" + "plain" + tail,
+        "curl_user": "curl -s --user=admin:" + "plain" + tail,
     }
 
 
@@ -278,6 +285,15 @@ class EdgeCaseTest(unittest.TestCase):
         reasons = [s["reason"] for s in result["report"]["skipped"]]
         self.assertEqual(reasons, ["duplicate_trial_id"] * 3)
 
+    def test_skipped_path_is_redacted(self):
+        value = "plain" + "Q7xZ" * 4
+        missing = self.tmp / ("API_KEY=" + value)
+        result = ingest([missing])
+        skipped = result["report"]["skipped"]
+        self.assertEqual([s["reason"] for s in skipped], ["not_a_directory"])
+        self.assertNotIn(value, json.dumps(result))
+        self.assertIn("[REDACTED:", skipped[0]["path"])
+
     def test_identical_transcripts_are_flagged(self):
         shutil.copytree(self.trial, self.trial.parent / "trial-09")
         t = self.one("trial-09")
@@ -372,6 +388,29 @@ class RedactTest(unittest.TestCase):
                 self.assertGreaterEqual(n, 1)
                 self.assertIn("before ", text)
                 self.assertIn("[REDACTED:", text)
+
+    def test_key_pass_cookie_and_curl_shapes(self):
+        value = "abc" + "Q7xZ" * 4
+        for text in ["PRIVATE_KEY=" + value, "ENCRYPTION_KEY=" + value, "SIGNING_KEY: " + value,
+                     "SSH_KEY=" + value, "ACCESS_KEY=" + value, "Private-Key: " + value,
+                     '"private_key": "' + value + '"', "DB_PASS=" + value, "MYSQL_PWD=" + value,
+                     "GPG_PASSPHRASE=" + value, "Cookie: session=" + value + "; theme=dark",
+                     "Set-Cookie: sid=" + value + "; Path=/", '"cookie": "sid=' + value + '"',
+                     "curl -u admin:" + value + " https://example.test",
+                     "curl --user admin:" + value + " https://example.test",
+                     "curl -s --user=admin:" + value, "curl -u 'admin:" + value + "' x"]:
+            with self.subTest(text=text):
+                out, n = redact(text)
+                self.assertNotIn(value, out)
+                self.assertEqual(n, 1)
+        # Negative controls: non-secret *_key names, test results, the working
+        # directory and other -u flags stay readable.
+        for text in ["primary_key: user_id_column", "sort_key=created_at_ts",
+                     "cache_key: arbiter_owner", "PASS: test_owner_timeout",
+                     "PWD=/home/user/project", "sort -u names.txt", "git push -u origin main",
+                     "curl -u admin https://example.test"]:
+            with self.subTest(text=text):
+                self.assertEqual(redact(text), (text, 0))
 
     def test_private_key_block(self):
         block = "-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----"
@@ -473,7 +512,10 @@ class RedactTest(unittest.TestCase):
         plain = "plain" + "Q7xZ" * 4
         config = {"agent": "claude-code", "input_tokens": 5, "tokenizer": "cl100k",
                   "env": [{"DB_PASSWORD": plain, "Api_Key": {"nested": plain}}],
-                  "SECRET": 42, "github_token": ""}
+                  "SECRET": 42, "github_token": "",
+                  "headers": {"Cookie": plain, "Private-Key": plain},
+                  "keys": {"ENCRYPTION_KEY": plain, "MYSQL_PWD": plain, "passphrase": plain,
+                           "primary_key": "id", "sort_key": "ts"}}
         out = red.value(config)
         self.assertNotIn(plain, json.dumps(out))
         self.assertEqual(out["env"][0]["DB_PASSWORD"], "[REDACTED:key]")
@@ -481,7 +523,11 @@ class RedactTest(unittest.TestCase):
         self.assertEqual((out["agent"], out["input_tokens"], out["tokenizer"]),
                          ("claude-code", 5, "cl100k"))
         self.assertEqual((out["SECRET"], out["github_token"]), (42, ""))
-        self.assertEqual(red.count, 2)
+        self.assertEqual(out["headers"], {"Cookie": "[REDACTED:key]",
+                                          "Private-Key": "[REDACTED:key]"})
+        self.assertEqual(out["keys"]["primary_key"], "id")
+        self.assertEqual(out["keys"]["sort_key"], "ts")
+        self.assertEqual(red.count, 7)
 
     def test_redactor_cuts_after_redacting(self):
         red = Redactor()

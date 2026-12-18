@@ -31,6 +31,11 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("gitlab_token", re.compile(r"\bglpat-[A-Za-z0-9_\-]{20,}")),
     ("huggingface_token", re.compile(r"\bhf_[A-Za-z0-9]{30,}")),
     ("npm_token", re.compile(r"\bnpm_[A-Za-z0-9]{36,}")),
+    # curl -u user:password, curl --user=user:password: only after curl, and only
+    # a value with a colon, so other -u flags (sort -u, git push -u) stay.
+    ("cli_password", re.compile(
+        r"(?P<keep>\bcurl\b[^\n|;&]*?\s(?:-u|--user)(?:[ \t]+|=)?)"
+        r"(?P<qq>[\"']?)[^\s:\"']*:[^\s\"']+(?P=qq)")),
     # mysql -p<password>, sshpass -p<password>: only after these commands, since
     # -p<word> is otherwise common harmless text (g++ -pthread).
     ("cli_password", re.compile(
@@ -38,9 +43,17 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 # The part of a name that says it holds a secret (API_KEY, api-key, x-api-key,
-# auth_token, DB_PASSWORD, ...). "tokens" and "tokenizer" are not secrets:
-# token counts such as input_tokens must stay readable.
-_SECRET_WORD = r"(?:API[_\-]?KEY|TOKEN(?![A-Za-z])|SECRET|PASSWORD|PASSWD|CREDENTIALS?)"
+# auth_token, DB_PASSWORD, PRIVATE_KEY, Set-Cookie, ...). "tokens" and
+# "tokenizer" are not secrets: token counts such as input_tokens must stay
+# readable. A *_KEY name is a secret only with a prefix that says so, so
+# primary_key, sort_key and cache_key stay readable. PASS and PWD count only
+# after "_" or "-" (DB_PASS, MYSQL_PWD), so test output "PASS: ..." and the
+# working-directory variable PWD=/home/user stay readable.
+_KEY_PREFIX = (r"(?:API|PRIVATE|ENCRYPTION|SIGNING|SSH|ACCESS|SECRET|MASTER|CLIENT|AUTH|"
+               r"SESSION|DEPLOY|HMAC|GPG|PGP|AES|CRYPTO|ENC|LICENSE)")
+_SECRET_WORD = (r"(?:" + _KEY_PREFIX + r"[_\-]?KEYS?(?![A-Za-z])|TOKEN(?![A-Za-z])|SECRET|"
+                r"PASSWORD|PASSWD|PASSPHRASE|(?<=[_\-])(?:PASS|PWD)(?![A-Za-z])|"
+                r"COOKIES?(?![A-Za-z])|CREDENTIALS?)")
 _SECRET_KEY = re.compile(r"(?i)" + _SECRET_WORD)
 
 # NAME=value, NAME: value, "name": "value", x-api-key: value, and the same
