@@ -1,0 +1,27 @@
+{
+  "at": 1797560409.2655246,
+  "hash": "e56f3900868a798ce1cd2501fd2acd0491cbce29",
+  "kind": "review",
+  "phase": 1,
+  "role": "review",
+  "session_id": "38272c82-05b3-5941-91c5-680c43e12322",
+  "structured_output": {
+    "evidence": [
+      "harness/analysis/redact.py Redactor.value redacts dict keys and values separately, so _ASSIGNMENT (which needs NAME=value in one string) never fires for JSON objects. Ran Redactor().value({'DB_PASSWORD':'hunter2xyz','env':{'API_KEY':'abcdef123456'}}) and got both values back unchanged.",
+      "ingest.py:225 (Claude tool_use input), :288 (Codex changes), :412 (load_request, run-request.toml) and :533 (config) all go through red.value, so nested secret-named fields are stored as-is in events.jsonl and trials.jsonl.",
+      "redact('curl -H \"x-api-key: abcdefghijkl123\" u') returns 0 redactions: API_?KEY in _ASSIGNMENT does not allow a hyphen.",
+      "redact('Authorization: Basic dXNlcjpwYXNzd29yZA==') returns 0 redactions: only the Bearer form is covered.",
+      "redact('PASSWORD=\"correct horse battery\"') gives 'PASSWORD=\"[REDACTED:assignment] horse battery\"', so a quoted value is only partly redacted. redact('password: p@ss,w0rd!') gives 0 because the value stops at ','. redact('mysql -u root -pS3cretPassw0rd') gives 0.",
+      "tests/test_ingest.py:214 test_secrets_are_redacted_everywhere and :319 test_each_secret_shape put secrets only into flat strings (tool_result text, final message, diff, check detail). No test puts a secret into a nested tool_use input, config or run-request.toml, or uses a header or Basic auth form.",
+      "Positive checks: Redactor.text redacts before it cuts (redact.py text()); malformed lines are redacted before excerpting (ingest.py:173); grade/workspace and grade/out are never read (ingest.py:6, :73); agent.stderr is not ingested; the test checks that inputs are unchanged."
+    ],
+    "findings": [
+      "Redactor.value must redact a value whose key matches the secret-name pattern (API_KEY, TOKEN, SECRET, PASSWORD, CREDENTIAL and similar, case-insensitive, also with hyphens), at any depth, including tool_use inputs, Codex changes, config and run-request.toml. Add a test with a secret in a nested tool_use input field and in config.",
+      "Extend _ASSIGNMENT so names may contain '-' (x-api-key, api-key, auth-token), and add Authorization: Basic <b64> to the patterns. Add tests for both.",
+      "Redact a quoted secret value up to its closing quote (spaces included), and do not stop an unquoted secret value at ',' or ';'. Add tests for 'PASSWORD=\"correct horse battery\"' and 'password: p@ss,w0rd!'.",
+      "Optional hardening: cover the common -p<password> CLI form (mysql, sshpass), or state in docs/eval-map.md that it is not covered."
+    ],
+    "summary": "Privacy review of phase ingest. Redaction is applied to every stored string (events, final message, diff paths, grade details, config, budget) and redacts before truncating, and originals stay untouched. But the redactor misses secrets in common shapes: values under secret-named keys in nested JSON (tool inputs, config, run-request.toml), header and flag forms, and passwords that contain spaces or punctuation. The tests only cover single-line token shapes, so these gaps go untested.",
+    "verdict": "CHANGES_REQUESTED"
+  }
+}
