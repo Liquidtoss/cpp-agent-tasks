@@ -1,0 +1,349 @@
+"""Ingestion of trial folders (harness/analysis). Offline: fixtures only, no agents, no compiling."""
+import hashlib
+import io
+import json
+import os
+import shutil
+import tempfile
+import unittest
+import unittest.mock
+from contextlib import redirect_stdout
+from pathlib import Path
+
+from harness.analysis import SCHEMA_VERSION, ingest
+from harness.analysis.__main__ import main as cli
+from harness.analysis.ingest import classify, find_trials, parse_transcript, source_id, _Ctx
+from harness.analysis.redact import Redactor, redact
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "ingest"
+PUB_NAME = "20261201-000000-synthetic-fixture-abc1234"
+PUB = FIXTURES / PUB_NAME
+LOCAL = FIXTURES / "local-run"
+SONNET = PUB / "arbiter-stuck-owner" / "claude-code-claude-sonnet-5-5"
+CODEX = PUB / "arbiter-stuck-owner" / "codex" / "trial-01"
+
+
+def tree_hash(root: Path) -> str:
+    h = hashlib.sha256()
+    for p in sorted(root.rglob("*")):
+        h.update(str(p.relative_to(root)).encode())
+        if p.is_file():
+            h.update(p.read_bytes())
+    return h.hexdigest()
+
+
+def by_id(result: dict) -> dict:
+    return {t["trial_id"]: t for t in result["trials"]}
+
+
+# Built at run time so no credential-shaped string is stored in the repository.
+def fake_secrets() -> dict[str, str]:
+    tail = "Q7xZ" * 8
+    return {
+        "anthropic": "sk-ant-" + "oat01-" + tail,
+        "openai": "sk-" + "proj-" + tail,
+        "github": "gh" + "p_" + tail,
+        "aws": "AKIA" + "Q7XZQ7XZQ7XZQ7XZ",
+        "env": "CLAUDE_CODE_OAUTH_TOKEN=" + "plain" + tail,
+        "bearer": "Authorization: Bearer " + "abc" + tail,
+    }
+
+
+class FixtureIngestTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.result = ingest([PUB, LOCAL])
+        cls.trials = by_id(cls.result)
+
+    def test_every_fixture_trial_is_found_and_synthetic(self):
+        self.assertEqual(len(self.result["trials"]), 6)
+        self.assertTrue(all(t["synthetic"] for t in self.result["trials"]))
+        self.assertTrue(all(e["synthetic"] for e in self.result["events"]))
+        self.assertEqual(self.result["report"]["real_trials"], 0)
+
+    def test_versioned(self):
+        for t in self.result["trials"]:
+            self.assertEqual(t["schema_version"], SCHEMA_VERSION)
+            self.assertIn("ingest_version", t)
+        self.assertEqual(self.result["report"]["schema_version"], SCHEMA_VERSION)
+
+    def test_ids(self):
+        tid = f"{PUB_NAME}/arbiter-stuck-owner/claude-code-claude-sonnet-5-5/trial-01"
+        t = self.trials[tid]
+        self.assertEqual(t["run_id"], PUB_NAME)
+        self.assertEqual(t["requested_model"], "claude-sonnet-5-5")
+        self.assertEqual(t["reported_model"], "claude-sonnet-5-5")
+        self.assertEqual(t["agent_version"], "9.9.9-synthetic")
+        self.assertEqual(t["session_id"], "sess-synth-1")
+        self.assertEqual(len(t["config_id"]), 12)
+        self.assertIn("local/local-run/arbiter-stuck-owner/noop/trial-01", self.trials)
+        ids = [e["event_id"] for e in self.result["events"]]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertIn(f"{tid}#1", ids)
+
+    def test_clean_pass(self):
+        t = self.trials[f"{PUB_NAME}/arbiter-stuck-owner/claude-code-claude-sonnet-5-5/trial-01"]
+        self.assertEqual(t["outcome_kind"], "passed")
+        self.assertEqual(t["cost"]["cost_usd"], 0.25)
+        self.assertEqual(t["cost"]["tokens"]["output_tokens"], 900)
+        self.assertEqual(t["tools"]["calls"], {"Bash": 1, "Edit": 1})
+        self.assertEqual(t["tools"]["errors"], 1)
+        self.assertEqual(t["tools"]["test_commands"], 1)
+        self.assertEqual(t["time"]["duration_ms"], 61000)
+        self.assertEqual(t["budget"]["max_budget_usd"], 2.5)
+        self.assertEqual(t["budget"]["max_total_usd"], 10)
+        self.assertEqual(t["rate_limit"]["five_hour"]["utilization"], 0.12)
+        self.assertEqual(t["diff"]["files_changed"], 2)
+        self.assertEqual((t["diff"]["insertions"], t["diff"]["deletions"]), (3, 1))
+        self.assertIsNone(t["workspace"])
+        self.assertEqual(t["workspace_missing_reason"], "dropped_by_publish")
+        self.assertFalse(t["interruptions"]["transcript_truncated"])
+        self.assertEqual(t["missing"], {})
+
+    def test_failed_trial_with_bad_transcript(self):
+        t = self.trials[f"{PUB_NAME}/arbiter-stuck-owner/claude-code-claude-sonnet-5-5/trial-02"]
+        self.assertEqual(t["outcome_kind"], "failed")
+        self.assertEqual(sorted(t["outcome"]["failed_checks"]), ["fifo_order", "stress_tsan"])
+        self.assertFalse(t["outcome"]["sanitizer"]["passed"])
+        self.assertEqual(t["outcome"]["sanitizer"]["reports_in_grader_stdout"], {"ThreadSanitizer": 3})
+        self.assertEqual(t["transcript"]["malformed_lines"], 2)
+        self.assertEqual(t["transcript"]["duplicate_events"], 1)
+        self.assertTrue(t["interruptions"]["transcript_truncated"])
+        self.assertEqual(t["interruptions"]["transcript_truncated_reason"], "last_line_incomplete")
+        self.assertTrue(t["interruptions"]["agent_timed_out"])
+        self.assertEqual(t["interruptions"]["agent_returncode"], 124)
+        # A repeated event is not counted twice.
+        self.assertEqual(t["tools"]["errors"], 1)
+        self.assertIsNone(t["turns"])
+        self.assertIsNone(t["cost"]["tokens"])
+
+    def test_codex_missing_values_are_null_with_reasons(self):
+        t = self.trials[f"{PUB_NAME}/arbiter-stuck-owner/codex/trial-01"]
+        self.assertEqual(t["transcript"]["format"], "codex-exec-json")
+        self.assertIsNone(t["cost"]["cost_usd"])
+        self.assertEqual(t["missing"]["cost_usd"], "not_reported_by_agent")
+        self.assertIsNone(t["reported_model"])
+        self.assertIsNone(t["agent_version"])
+        self.assertEqual(t["session_id"], "thread-synth-1")
+        self.assertEqual(t["tools"]["calls"], {"command_execution": 1, "file_change": 1})
+        self.assertEqual(t["tools"]["errors"], 1)
+        self.assertEqual(t["transcript"]["duplicate_events"], 1)
+        self.assertEqual(t["cost"]["tokens"]["input_tokens"], 1200)
+        self.assertIsNone(t["budget"]["max_budget_usd"])
+
+    def test_fixed_solution_has_workspace_and_no_transcript(self):
+        t = self.trials["local/local-run/arbiter-stuck-owner/noop/trial-01"]
+        self.assertEqual(t["workspace"], {"present": True})
+        self.assertIsNone(t["transcript"])
+        self.assertEqual(t["missing"]["transcript"], "not_a_coding_agent")
+        self.assertEqual(t["missing"]["budget"], "run_request_not_in_source")
+        self.assertTrue(t["diff"]["empty"])
+
+    def test_broken_and_missing_result_json(self):
+        broken = self.trials["local/local-run/unknown-task/unknown-agent/trial-02"]
+        self.assertEqual(broken["outcome_kind"], "unknown")
+        self.assertEqual(broken["missing"]["result_json"], "unreadable")
+        self.assertTrue(broken["errors"])
+        absent = self.trials["local/local-run/unknown-task/unknown-agent/trial-03"]
+        self.assertEqual(absent["missing"]["result_json"], "file_absent")
+        self.assertIsNone(absent["task"])
+        self.assertIsNone(absent["outcome"]["passed"])
+
+
+class ImmutabilityAndCliTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def run_cli(self, *args) -> int:
+        with redirect_stdout(io.StringIO()):
+            return cli(list(args))
+
+    def test_inputs_unchanged_and_outputs_written(self):
+        before = tree_hash(FIXTURES)
+        out = self.tmp / "out"
+        self.assertEqual(self.run_cli("ingest", str(PUB), str(LOCAL), "--out", str(out)), 0)
+        self.assertEqual(tree_hash(FIXTURES), before)
+        trials = [json.loads(line) for line in (out / "trials.jsonl").read_text().splitlines()]
+        self.assertEqual(len(trials), 6)
+        report = json.loads((out / "ingest-report.json").read_text())
+        self.assertEqual(report["trials"], 6)
+        self.assertTrue((out / "events.jsonl").read_text())
+
+    def test_refuses_to_overwrite(self):
+        out = self.tmp / "out"
+        self.run_cli("ingest", str(LOCAL), "--out", str(out))
+        with self.assertRaises(SystemExit):
+            self.run_cli("ingest", str(LOCAL), "--out", str(out))
+        self.assertEqual(self.run_cli("ingest", str(LOCAL), "--out", str(out), "--overwrite"), 0)
+
+    def test_refuses_output_inside_input(self):
+        src = self.tmp / "src"
+        shutil.copytree(LOCAL, src)
+        before = tree_hash(src)
+        with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+            with open(os.devnull, "w") as null, unittest.mock.patch("sys.stderr", null):
+                cli(["ingest", str(src), "--out", str(src / "analysis")])
+        self.assertEqual(tree_hash(src), before)
+        self.assertFalse((src / "analysis").exists())
+
+    def test_source_names(self):
+        self.assertEqual(source_id(PUB), PUB_NAME)
+        self.assertEqual(source_id(LOCAL), "local/local-run")
+        self.assertEqual(source_id(LOCAL, "given"), "given")
+        self.assertEqual(source_id(Path("/x/20261217-104703-stage-1-run50029731304")),
+                         "20261217-104703-stage-1-run50029731304")
+
+
+class EdgeCaseTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.src = self.tmp / PUB_NAME
+        shutil.copytree(PUB, self.src)
+        self.trial = self.src / "arbiter-stuck-owner" / "claude-code-claude-sonnet-5-5" / "trial-01"
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def one(self, trial_name="trial-01"):
+        return by_id(ingest([self.src]))[
+            f"{PUB_NAME}/arbiter-stuck-owner/claude-code-claude-sonnet-5-5/{trial_name}"]
+
+    def test_secrets_are_redacted_everywhere(self):
+        secrets = fake_secrets()
+        blob = "\n".join(secrets.values())
+        lines = self.trial.joinpath("transcript.jsonl").read_text().splitlines()
+        event = json.loads(lines[3])
+        event["message"]["content"][0]["content"] = "env dump:\n" + blob
+        lines[3] = json.dumps(event)
+        self.trial.joinpath("transcript.jsonl").write_text("\n".join(lines) + "\n")
+        self.trial.joinpath("final_message.md").write_text("token was " + secrets["anthropic"])
+        with self.trial.joinpath("changes.diff").open("a") as f:
+            f.write("+const char* k = \"" + secrets["openai"] + "\";\n")
+        result_path = self.trial / "result.json"
+        r = json.loads(result_path.read_text())
+        r["grade"]["checks"][1]["detail"] = "leaked " + secrets["github"]
+        result_path.write_text(json.dumps(r))
+
+        out = self.tmp / "out"
+        with redirect_stdout(io.StringIO()):
+            cli(["ingest", str(self.src), "--out", str(out)])
+        written = "".join(p.read_text() for p in out.iterdir())
+        for name, secret in secrets.items():
+            value = secret.split("=", 1)[-1].split("Bearer ")[-1]
+            self.assertNotIn(value, written, name)
+        self.assertIn("[REDACTED:", written)
+        report = json.loads((out / "ingest-report.json").read_text())
+        self.assertGreaterEqual(report["redactions"], len(secrets) + 3)
+        # The input still holds the secret: originals are never rewritten.
+        self.assertIn(secrets["anthropic"], self.trial.joinpath("final_message.md").read_text())
+
+    def test_duplicate_trial_ids_are_skipped(self):
+        result = ingest([self.src, self.src])
+        self.assertEqual(len(result["trials"]), 3)
+        reasons = [s["reason"] for s in result["report"]["skipped"]]
+        self.assertEqual(reasons, ["duplicate_trial_id"] * 3)
+
+    def test_identical_transcripts_are_flagged(self):
+        shutil.copytree(self.trial, self.trial.parent / "trial-09")
+        t = self.one("trial-09")
+        self.assertTrue(t["duplicate_of"].endswith("/trial-01"))
+
+    def test_symlinked_input_is_not_followed(self):
+        outside = self.tmp / "outside.jsonl"
+        outside.write_text('{"type":"result","subtype":"success"}\n')
+        (self.trial / "transcript.jsonl").unlink()
+        (self.trial / "transcript.jsonl").symlink_to(outside)
+        t = self.one()
+        self.assertIsNone(t["transcript"])
+        self.assertTrue(any("symlink" in e for e in t["errors"]))
+
+    def test_missing_terminal_event_is_truncation(self):
+        lines = self.trial.joinpath("transcript.jsonl").read_text().splitlines()
+        self.trial.joinpath("transcript.jsonl").write_text("\n".join(lines[:-1]) + "\n")
+        t = self.one()
+        self.assertTrue(t["interruptions"]["transcript_truncated"])
+        self.assertEqual(t["interruptions"]["transcript_truncated_reason"], "no_terminal_event")
+        self.assertEqual(t["cost"]["cost_usd"], 0.25)   # still the reported value from result.json
+
+    def test_grader_stdout_disagreement_is_reported(self):
+        # Negative control: result.json says fifo_order passed, the grader says it failed.
+        stdout = self.trial / "grade" / "grader.stdout"
+        stdout.write_text(stdout.read_text().replace("CHECK fifo_order PASS", "CHECK fifo_order FAIL x"))
+        self.assertEqual(self.one()["outcome"]["check_lines_disagree"], ["fifo_order"])
+
+    def test_trial_without_marker_or_result_is_not_counted_real(self):
+        local = self.tmp / "plain"
+        shutil.copytree(LOCAL, local)
+        (local / "SYNTHETIC").unlink()
+        rep = ingest([local])["report"]
+        self.assertEqual(rep["real_trials"], 0)
+        self.assertEqual(rep["unknown_provenance_trials"], 2)
+
+    def test_trial_folders_inside_workspaces_are_ignored(self):
+        (self.trial / "workspace" / "trial-77").mkdir(parents=True)
+        (self.trial / "grade" / "out" / "trial-78").mkdir(parents=True)
+        names = [p.name for p in find_trials(self.src)]
+        self.assertNotIn("trial-77", names)
+        self.assertNotIn("trial-78", names)
+
+    def test_malformed_only_transcript(self):
+        ctx = _Ctx("t", Redactor())
+        s, events = parse_transcript(b"\x00\xff not json\n[1,2]\n", ctx)
+        self.assertEqual(s.malformed_lines, 2)
+        self.assertEqual(s.events, 0)
+        self.assertEqual([e["type"] for e in events], ["malformed", "malformed"])
+
+
+class ClassifyTest(unittest.TestCase):
+    def outcome(self, passed=False, timed=False):
+        return {"passed": passed, "grader_timed_out": timed}
+
+    def test_kinds(self):
+        empty = {"empty": True}
+        edited = {"empty": False}
+        self.assertEqual(classify(True, self.outcome(True), {}, edited, False)[0], "passed")
+        self.assertEqual(classify(True, self.outcome(), {}, edited, False)[0], "failed")
+        self.assertEqual(classify(True, self.outcome(timed=True), {}, edited, False),
+                         ("infrastructure", "grader_timed_out"))
+        self.assertEqual(classify(True, self.outcome(), {"agent_timed_out": True}, empty, False),
+                         ("infrastructure", "agent_timed_out_before_any_edit"))
+        # Negative control: a timeout after edits is the agent's failure, not infrastructure.
+        self.assertEqual(classify(True, self.outcome(), {"agent_timed_out": True}, edited, False)[0], "failed")
+        self.assertEqual(classify(False, self.outcome(), {}, None, False)[0], "unknown")
+
+
+class RedactTest(unittest.TestCase):
+    def test_each_secret_shape(self):
+        for name, secret in fake_secrets().items():
+            with self.subTest(name=name):
+                text, n = redact(f"before {secret} after")
+                self.assertGreaterEqual(n, 1)
+                self.assertIn("before ", text)
+                self.assertIn("[REDACTED:", text)
+
+    def test_private_key_block(self):
+        block = "-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----"
+        text, n = redact("x " + block + " y")
+        self.assertEqual((text, n), ("x [REDACTED:private_key] y", 1))
+
+    def test_ordinary_text_is_kept(self):
+        # Negative controls: token counts, hashes, file names and prose stay as they are.
+        for text in ['"cache_read_input_tokens": 133306', "commit 5e81cd7fb7ec",
+                     "index 5b02cc4..e624e2b 100644", "max_tokens=128000",
+                     "the token bucket refills", "src/arbiter.cpp", "sk-short"]:
+            with self.subTest(text=text):
+                self.assertEqual(redact(text), (text, 0))
+
+    def test_redactor_cuts_after_redacting(self):
+        red = Redactor()
+        secret = fake_secrets()["anthropic"]
+        out = red.text("x" * 10 + secret, limit=15)
+        self.assertNotIn(secret[:15], out)
+        self.assertEqual(red.count, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

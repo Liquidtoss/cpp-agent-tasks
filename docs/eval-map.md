@@ -83,6 +83,26 @@ Published trials are not complete trial folders. `.github/workflows/agent-runs.y
 4. **Fixtures live in `tests/fixtures/`**, every one marked synthetic in its own data (`"synthetic": true`), so a synthetic record can never be counted as a real run.
 5. **Standard library only, Python 3.11+**, as `CLAUDE.md` requires. Tests stay offline: no agent CLI, no network, no compilation in unit tests (grader validation already covers compilation).
 
+## Ingestion (phase 2)
+
+`python -m harness.analysis ingest SRC [SRC ...] [--out DIR] [--source NAME] [--overwrite]` reads every `trial-NN/` under each `SRC` (a published `run-results` folder, a local run folder or one trial folder) and writes three files to `DIR` (default `runs/analysis/ingest`, git-ignored):
+
+- `trials.jsonl`: one record per trial. IDs (`trial_id`, `run_id` = source, `task`, `agent`, `agent_label`, `requested_model`, `reported_model`, `agent_version`, `session_id`, `config_id` = first 12 hex of the SHA-256 of the `config` object), `budget` (`max_budget_usd`, `max_total_usd`, `trials_requested` from a `run-request.toml` at the source's top; republished folders have none, so they are `null` with `missing.budget`), `outcome_kind` (`passed`, `failed`, `infrastructure`, `unknown`) with its reason, `outcome` (checks, failed checks, sanitizer checks and sanitizer report counts in `grade/grader.stdout`, `check_lines_disagree` between `result.json` and the `CHECK` lines), `cost` (the agent's own estimate and token counts), `time`, `turns`, `interruptions` (timeout, return code, result subtype, truncated transcript, unfinished tool calls, permission denials, rate limiting, API errors, grader timeout), `rate_limit`, `tools` (calls by name, tool errors, test commands found by a regex, labelled heuristic), `transcript` (format, SHA-256, line, malformed and duplicate counts), `diff` (files, insertions, deletions, SHA-256), `workspace` / `workspace_missing_reason`, the redacted `final_message`, `missing` (field -> reason), `errors` and `redactions`.
+- `events.jsonl`: one record per transcript line, `event_id = <trial_id>#<line>`, with type, tool name, tool use id, error flag and redacted excerpts (at most 2000 characters) of tool inputs and outputs. Unparseable lines are `type: "malformed"`; repeated events (same `uuid`, same Codex item and phase, or the identical line) are kept with `duplicate: true` and not counted twice.
+- `ingest-report.json`: counts of trials (real, synthetic, unknown provenance), events, outcome kinds, malformed lines, duplicates, truncated transcripts, redactions, and skipped inputs.
+
+Rules the code follows:
+
+- **Read-only inputs.** Files are only read; symlinks are not followed; `--out` inside a source is refused, and existing outputs are kept unless `--overwrite`.
+- **Synthetic is explicit.** A trial is synthetic when its `result.json` says `"synthetic": true`, when its agent is a fixed solution (`noop`, `reference`, `mutant:<name>`), or when a `SYNTHETIC` file sits at the source's top. A trial with no readable `result.json` is `unknown` and never counted as a real trial.
+- **Missing stays missing.** Codex reports no cost or model, so those are `null` with `not_reported_by_agent`; a missing file is `file_absent`.
+- **Duplicates.** A `trial_id` seen twice in one ingest is skipped and listed in the report; a trial whose transcript is byte-identical to another's gets `duplicate_of`.
+- **Truncation.** A last line without a newline that doesn't parse is `last_line_incomplete`; a transcript with no terminal event (Claude Code `result`, Codex `turn.completed` or `turn.failed`) is `no_terminal_event`.
+- **Redaction** (`harness/analysis/redact.py`) runs on every stored string before it is cut short: Anthropic, OpenAI, GitHub, AWS, Slack and Google keys, JWTs, bearer tokens, credentials in URLs, private key blocks and `NAME=value` where the name holds `KEY`, `TOKEN`, `SECRET`, `PASSWORD` or `CREDENTIAL` and the value has a letter. Inputs keep their original text.
+- **Codex format.** The Codex parser follows the `codex exec --json` event names (`thread.started`, `item.started`, `item.completed`, `turn.completed`, `turn.failed`, `error`); no real Codex transcript exists yet, so it is checked only against the synthetic fixture.
+
+Fixtures are in `tests/fixtures/ingest/` (see its README); the redaction tests build their fake secrets at run time.
+
 ## Trust boundaries
 
 | Source | Trust | Handling |
@@ -138,3 +158,8 @@ The controller runs both after each phase. Paid commands (`--agent claude-code`,
 - `docs/writing-tasks.md`
 - `run-request.example.toml`
 - `tests/test_harness.py`
+- `harness/analysis/ingest.py`
+- `harness/analysis/redact.py`
+- `harness/analysis/__main__.py`
+- `tests/test_ingest.py`
+- `tests/fixtures/ingest/README.md`
