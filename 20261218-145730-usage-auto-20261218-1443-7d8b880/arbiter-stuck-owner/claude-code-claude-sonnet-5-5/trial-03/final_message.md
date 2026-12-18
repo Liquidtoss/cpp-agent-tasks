@@ -1,0 +1,3 @@
+That notification is for the first background command. It ran my initial combined build-and-test step, which hung on the waiter-wakeup bug I fixed afterward. The harness stopped it at its time limit. I didn't need to restart it.
+
+The final results came from separate runs after the fix: the normal build, 30 runs of the lease test, and the ThreadSanitizer build. All passed. The work is complete as summarized above, and nothing is left running.
