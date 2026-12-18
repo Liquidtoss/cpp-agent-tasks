@@ -529,6 +529,75 @@ class RedactTest(unittest.TestCase):
         self.assertEqual(out["keys"]["sort_key"], "ts")
         self.assertEqual(red.count, 7)
 
+    def test_authorization_with_other_schemes(self):
+        cred = "abc" + "Q7xZ" * 4
+        cases = {
+            "Authorization: token " + cred + " then text":
+                "Authorization: token [REDACTED:authorization] then text",
+            "authorization: Digest username=\"bob\", realm=\"r\", response=\"" + cred + "\"":
+                "authorization: Digest [REDACTED:authorization]",
+            "Proxy-Authorization: Negotiate " + cred:
+                "Proxy-Authorization: Negotiate [REDACTED:authorization]",
+            "Authorization: AWS4-HMAC-SHA256 Credential=AKID/x, Signature=" + cred:
+                "Authorization: AWS4-HMAC-SHA256 [REDACTED:authorization]",
+            'curl -H "Authorization: token ' + cred + '" https://example.test':
+                'curl -H "Authorization: token [REDACTED:authorization]" https://example.test',
+            '{"Authorization": "token ' + cred + '", "n": 1}':
+                '{"Authorization": "token [REDACTED:authorization]", "n": 1}',
+            '{\\"Authorization\\": \\"Digest response=\\"' + cred + '\\"\\"}':
+                '{\\"Authorization\\": \\"Digest [REDACTED:authorization]\\"}',
+        }
+        for text, want in cases.items():
+            with self.subTest(text=text):
+                out, n = redact(text)
+                self.assertNotIn(cred, out)
+                self.assertEqual((out, n), (want, 1))
+        # Negative controls: a scheme word with no credential, and Bearer and
+        # Basic, which keep their own kinds.
+        for text in ["Authorization: Basic", "Authorization: Bearer", "Authorization: required",
+                     "authorization header is missing"]:
+            with self.subTest(text=text):
+                self.assertEqual(redact(text), (text, 0))
+        self.assertEqual(redact("Proxy-Authorization: Bearer " + cred),
+                         ("Proxy-Authorization: Bearer [REDACTED:bearer]", 1))
+
+    def test_numeric_secrets_under_secret_names(self):
+        for text, want in {"api_key: 12345678": "api_key: [REDACTED:assignment]",
+                           "token=12345678901234": "token=[REDACTED:assignment]",
+                           "PIN=482913": "PIN=[REDACTED:assignment]",
+                           '"password": "12345678"': '"password": "[REDACTED:assignment]"',
+                           "DB_PASSWORD=987654 next": "DB_PASSWORD=[REDACTED:assignment] next",
+                           "tool --pin 482913": "tool --pin [REDACTED:flag]"}.items():
+            with self.subTest(text=text):
+                self.assertEqual(redact(text), (want, 1))
+        # Negative controls next to them: token counts, limits and budgets, short
+        # numbers, and names that only contain "pin".
+        for text in ["input_tokens: 5000", '"cache_read_input_tokens": 133306', "max_tokens=128000",
+                     "token_limit=200000", "TOKEN_BUDGET: 1000000", "max_token=128000",
+                     "token_count: 123456", "token: 5", "PIN: 1234", "--password 1234",
+                     "spin=123456", "pinned: 1234567", "--token-limit 200000"]:
+            with self.subTest(text=text):
+                self.assertEqual(redact(text), (text, 0))
+
+    def test_flag_and_value_in_separate_list_elements(self):
+        red = Redactor()
+        value = "abc" + "Q7xZ" * 4
+        argv = ["curl", "--token", value, "-H", "Authorization: token " + value,
+                "--api-key", "12345678", "-password", value, "--token", "--verbose",
+                "--token-limit", "200000", "--max-tokens", "128000", "--name", value,
+                "--secret", 42]
+        out = red.value({"cmd": argv})["cmd"]
+        # --name is not a secret flag, so its value stays; every other copy goes.
+        self.assertEqual(json.dumps(out).count(value), 1)
+        self.assertEqual(out, ["curl", "--token", "[REDACTED:flag]", "-H",
+                               "Authorization: token [REDACTED:authorization]",
+                               "--api-key", "[REDACTED:flag]", "-password", "[REDACTED:flag]",
+                               "--token", "--verbose", "--token-limit", "200000",
+                               "--max-tokens", "128000", "--name", value, "--secret", 42])
+        self.assertEqual(red.count, 4)
+        # A list that is not argv-like is left to text redaction.
+        self.assertEqual(Redactor().value(["token", "abcdefgh"]), ["token", "abcdefgh"])
+
     def test_redactor_cuts_after_redacting(self):
         red = Redactor()
         secret = fake_secrets()["anthropic"]

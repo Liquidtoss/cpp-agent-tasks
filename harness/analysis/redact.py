@@ -26,6 +26,17 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("bearer", re.compile(r"(?i)(?<=bearer )[A-Za-z0-9._~+/\-]{16,}=*")),
     ("basic_auth", re.compile(
         r"(?i)(?P<keep>authorization[\"']?\s*[:=]\s*[\"']?basic\s+)[A-Za-z0-9+/]{8,}={0,2}")),
+    # Authorization / Proxy-Authorization with any other scheme (token, Digest,
+    # AWS4-HMAC-SHA256, a custom one): the scheme word stays, the credential
+    # after it goes. It runs to whitespace, a quote or a comma, plus any further
+    # comma-separated name=value or name="value" parameters (Digest, AWS SigV4).
+    # Bearer and Basic have their own patterns above.
+    ("authorization", re.compile(
+        r"(?i)(?P<keep>(?<![A-Za-z0-9_])(?:proxy-)?authorization\\*[\"']?\s*[:=]\s*\\*[\"']?"
+        r"(?!(?:bearer|basic)\b)[A-Za-z][A-Za-z0-9_.\-]*[ \t]+)"
+        r"(?:[A-Za-z0-9_\-]+=(?:\\*\"[^\"\n\\]*\\*\"|[^\s\"',;\\]*)|[^\s\"',;\\]+)"
+        r"(?:[ \t]*,[ \t]*(?:[A-Za-z0-9_\-]+=(?:\\*\"[^\"\n\\]*\\*\"|[^\s\"',;\\]*)"
+        r"|[^\s\"',;\\]+))*")),
     ("url_credentials", re.compile(r"(?<=://)[^/\s:@]+:[^/\s@]+(?=@)")),
     ("stripe_key", re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}")),
     ("gitlab_token", re.compile(r"\bglpat-[A-Za-z0-9_\-]{20,}")),
@@ -53,7 +64,7 @@ _KEY_PREFIX = (r"(?:API|PRIVATE|ENCRYPTION|SIGNING|SSH|ACCESS|SECRET|MASTER|CLIE
                r"SESSION|DEPLOY|HMAC|GPG|PGP|AES|CRYPTO|ENC|LICENSE)")
 _SECRET_WORD = (r"(?:" + _KEY_PREFIX + r"[_\-]?KEYS?(?![A-Za-z])|TOKEN(?![A-Za-z])|SECRET|"
                 r"PASSWORD|PASSWD|PASSPHRASE|(?<=[_\-])(?:PASS|PWD)(?![A-Za-z])|"
-                r"COOKIES?(?![A-Za-z])|CREDENTIALS?)")
+                r"COOKIES?(?![A-Za-z])|CREDENTIALS?|(?<![A-Za-z])PIN(?![A-Za-z]))")
 _SECRET_KEY = re.compile(r"(?i)" + _SECRET_WORD)
 
 # NAME=value, NAME: value, "name": "value", x-api-key: value, and the same
@@ -93,12 +104,23 @@ _FLAG = re.compile(
     """)
 
 
-def _has_letter(value: str) -> bool:
-    return any(c.isalpha() for c in value)
+# A secret-named setting whose value is a plain number is a count or a limit
+# when its name says so (token_limit=200000, TOKEN_BUDGET: 1000000,
+# max_token=128000); any other numeric value under a secret name is a secret.
+_COUNT_NAME = re.compile(
+    r"(?i)(?:^|[_\-])(?:max|min|num|n|total|count|counts|limit|limits|budget|usage|len|length|"
+    r"size|ttl|expiry|expires|timeout|lifetime|refresh|bucket|rate)(?:[_\-]|$)")
 
 
-def _plausible(value: str, minimum: int) -> bool:
-    return not value.startswith("[REDACTED:") and len(value) >= minimum and _has_letter(value)
+def _plausible(value: str, minimum: int, name: str = "") -> bool:
+    """A value under a secret name is a secret when it is long enough. Digits
+    count too (api_key: 12345678, PIN=482913), but a number needs at least six
+    digits and a name that does not say it is a count."""
+    if value.startswith("[REDACTED:") or len(value) < minimum:
+        return False
+    if value.isdigit():
+        return len(value) >= 6 and not _COUNT_NAME.search(name.lstrip("-"))
+    return True
 
 
 def redact(text: str) -> tuple[str, int]:
@@ -117,20 +139,21 @@ def redact(text: str) -> tuple[str, int]:
     def _assign(m: re.Match[str]) -> str:
         nonlocal count
         mark = MARK.format(kind="assignment")
-        head = m.group("name") + m.group("sep")
+        name = m.group("name")
+        head = name + m.group("sep")
         if m.group("q") is not None:
-            if not _plausible(m.group("qval"), 4):
+            if not _plausible(m.group("qval"), 4, name):
                 return m.group(0)
             count += 1
             return f"{head}{m.group('q')}{mark}{m.group('q')}"
         if m.group("eq") is not None:
-            if not _plausible(m.group("eval"), 4):
+            if not _plausible(m.group("eval"), 4, name):
                 return m.group(0)
             close = m.group("eo") + m.group("eq")
             count += 1
             return f"{head}{close}{mark}{close}"
         if m.group("uo") is not None:
-            if not _plausible(m.group("uval").rstrip(), 4):
+            if not _plausible(m.group("uval").rstrip(), 4, name):
                 return m.group(0)
             count += 1
             return f"{head}{m.group('uo')}{mark}"
@@ -140,12 +163,14 @@ def redact(text: str) -> tuple[str, int]:
         # word is scanned again unless the whole line is redacted.
         tail = rest[len(word):]
         yaml_style = m.group("nq") is None and "=" not in m.group("sep")
-        if yaml_style:
+        if yaml_style and not word.isdigit():
+            # A phrase password: the whole rest of the line.
             value = rest.rstrip()
-            if not word.isdigit() and _plausible(value, 6):
+            if _plausible(value, 6, name):
                 count += 1
                 return f"{head}{mark}{rest[len(value):]}"
-        elif _plausible(word, 6):
+        elif _plausible(word, 6, name):
+            # After "=", or a number after "NAME:": the first word only.
             count += 1
             return f"{head}{mark}{_ASSIGNMENT.sub(_assign, tail)}"
         return f"{head}{word}{_ASSIGNMENT.sub(_assign, tail)}"
@@ -155,19 +180,24 @@ def redact(text: str) -> tuple[str, int]:
     def _flag(m: re.Match[str]) -> str:
         nonlocal count
         mark = MARK.format(kind="flag")
-        head = m.group("flag") + m.group("sp")
+        flag = m.group("flag")
+        head = flag + m.group("sp")
         if m.group("q") is not None:
-            if not _plausible(m.group("qval"), 4):
+            if not _plausible(m.group("qval"), 4, flag):
                 return m.group(0)
             count += 1
             return f"{head}{m.group('q')}{mark}{m.group('q')}"
-        if not _plausible(m.group("value"), 4):
+        if not _plausible(m.group("value"), 4, flag):
             return m.group(0)
         count += 1
         return f"{head}{mark}"
 
     text = _FLAG.sub(_flag, text)
     return text, count
+
+
+# A whole list element that is a secret-named flag (["--token", VALUE]).
+_FLAG_ELEMENT = re.compile(r"(?i)--?[A-Z0-9_\-]*" + _SECRET_WORD + r"[A-Z0-9_\-]*")
 
 
 def is_secret_key(key: str) -> bool:
@@ -197,7 +227,7 @@ class Redactor:
         if isinstance(obj, str):
             return self.text(obj, limit)
         if isinstance(obj, list):
-            return [self.value(v, limit) for v in obj]
+            return self._list(obj, limit)
         if isinstance(obj, dict):
             out = {}
             for k, v in obj.items():
@@ -205,6 +235,23 @@ class Redactor:
                 out[key] = self._secret(v) if is_secret_key(str(k)) else self.value(v, limit)
             return out
         return obj
+
+    def _list(self, items: list, limit: int | None) -> list:
+        """An argv-style list keeps a flag and its value in separate elements
+        (["--token", VALUE], ["-H", "Authorization: ..."]), which text redaction
+        never sees together: the string after a secret-named flag element is
+        redacted whole. One that starts with "-" is the next flag."""
+        out = []
+        after_flag = None
+        for v in items:
+            if (after_flag is not None and isinstance(v, str) and not v.startswith("-")
+                    and _plausible(v, 4, after_flag)):
+                self.count += 1
+                out.append(MARK.format(kind="flag"))
+            else:
+                out.append(self.value(v, limit))
+            after_flag = v if isinstance(v, str) and _FLAG_ELEMENT.fullmatch(v) else None
+        return out
 
     def _secret(self, obj):
         """Replace every non-empty string in obj; numbers, booleans and null stay."""
