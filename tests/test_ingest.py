@@ -240,6 +240,32 @@ class EdgeCaseTest(unittest.TestCase):
         # The input still holds the secret: originals are never rewritten.
         self.assertIn(secrets["anthropic"], self.trial.joinpath("final_message.md").read_text())
 
+    def test_secret_named_keys_are_redacted_at_any_depth(self):
+        # A secret whose shape no pattern knows, held only by its key name, in a
+        # nested tool_use input and in the run-request.toml at the source's top.
+        plain = "plain" + "Q7xZ" * 6
+        lines = self.trial.joinpath("transcript.jsonl").read_text().splitlines()
+        event = json.loads(lines[1])
+        event["message"]["content"][0]["input"] = {
+            "command": "deploy", "env": {"service": {"X-Api-Key": plain, "Auth-Token": [plain]}}}
+        lines[1] = json.dumps(event)
+        self.trial.joinpath("transcript.jsonl").write_text("\n".join(lines) + "\n")
+        with self.src.joinpath("run-request.toml").open("a") as f:
+            f.write('\n[credentials]\ndeploy_password = "' + plain + '"\n')
+
+        out = self.tmp / "out"
+        with redirect_stdout(io.StringIO()):
+            cli(["ingest", str(self.src), "--out", str(out)])
+        written = "".join(p.read_text() for p in out.iterdir())
+        self.assertNotIn(plain, written)
+        self.assertIn("[REDACTED:key]", written)
+        self.assertIn('"command": "deploy"', written.replace('\\"', '"'))
+
+        from harness.analysis.ingest import load_request
+        request, missing = load_request(self.src, Redactor())
+        self.assertIsNone(missing)
+        self.assertEqual(request["credentials"]["deploy_password"], "[REDACTED:key]")
+
     def test_duplicate_trial_ids_are_skipped(self):
         result = ingest([self.src, self.src])
         self.assertEqual(len(result["trials"]), 3)
@@ -336,6 +362,49 @@ class RedactTest(unittest.TestCase):
                      "the token bucket refills", "src/arbiter.cpp", "sk-short"]:
             with self.subTest(text=text):
                 self.assertEqual(redact(text), (text, 0))
+
+    def test_hyphenated_names_and_basic_auth(self):
+        value = "abc" + "Q7xZ" * 4
+        for text in ["x-api-key: " + value, "api-key=" + value, "auth-token: " + value,
+                     "X-API-KEY=" + value, '"api-key": "' + value + '"']:
+            with self.subTest(text=text):
+                out, n = redact(text)
+                self.assertNotIn(value, out)
+                self.assertEqual(n, 1)
+        basic = "dXNlcjpwYXNzd29yZA=="
+        out, n = redact("Authorization: Basic " + basic)
+        self.assertEqual((out, n), ("Authorization: Basic [REDACTED:basic_auth]", 1))
+
+    def test_quoted_value_with_spaces_and_unquoted_with_punctuation(self):
+        out, n = redact('PASSWORD="correct horse battery" next')
+        self.assertEqual((out, n), ('PASSWORD="[REDACTED:assignment]" next', 1))
+        out, n = redact("password: p@ss,w0rd! next")
+        self.assertEqual((out, n), ("password: [REDACTED:assignment] next", 1))
+        out, n = redact("db_password=semi;colon;pw")
+        self.assertEqual((out, n), ("db_password=[REDACTED:assignment]", 1))
+
+    def test_assignment_negative_controls(self):
+        # Prose about basic auth, compiler flags and token counts are not secrets.
+        for text in ["basic setup steps", "Authorization: Basic", "g++ -pthread -O2 main.cpp",
+                     "input_tokens: 5000", "tokenizer=cl100kbase", '"max_tokens": "128000"',
+                     'password: ""']:
+            with self.subTest(text=text):
+                self.assertEqual(redact(text), (text, 0))
+
+    def test_value_redacts_secret_keys_but_keeps_counts(self):
+        red = Redactor()
+        plain = "plain" + "Q7xZ" * 4
+        config = {"agent": "claude-code", "input_tokens": 5, "tokenizer": "cl100k",
+                  "env": [{"DB_PASSWORD": plain, "Api_Key": {"nested": plain}}],
+                  "SECRET": 42, "github_token": ""}
+        out = red.value(config)
+        self.assertNotIn(plain, json.dumps(out))
+        self.assertEqual(out["env"][0]["DB_PASSWORD"], "[REDACTED:key]")
+        self.assertEqual(out["env"][0]["Api_Key"], {"nested": "[REDACTED:key]"})
+        self.assertEqual((out["agent"], out["input_tokens"], out["tokenizer"]),
+                         ("claude-code", 5, "cl100k"))
+        self.assertEqual((out["SECRET"], out["github_token"]), (42, ""))
+        self.assertEqual(red.count, 2)
 
     def test_redactor_cuts_after_redacting(self):
         red = Redactor()
