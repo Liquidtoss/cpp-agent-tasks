@@ -27,6 +27,14 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("basic_auth", re.compile(
         r"(?i)(?P<keep>authorization[\"']?\s*[:=]\s*[\"']?basic\s+)[A-Za-z0-9+/]{8,}={0,2}")),
     ("url_credentials", re.compile(r"(?<=://)[^/\s:@]+:[^/\s@]+(?=@)")),
+    ("stripe_key", re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}")),
+    ("gitlab_token", re.compile(r"\bglpat-[A-Za-z0-9_\-]{20,}")),
+    ("huggingface_token", re.compile(r"\bhf_[A-Za-z0-9]{30,}")),
+    ("npm_token", re.compile(r"\bnpm_[A-Za-z0-9]{36,}")),
+    # mysql -p<password>, sshpass -p<password>: only after these commands, since
+    # -p<word> is otherwise common harmless text (g++ -pthread).
+    ("cli_password", re.compile(
+        r"(?P<keep>\b(?:mysql|mysqldump|mysqladmin|mariadb|sshpass)\b[^\n|;&]*?\s-p)[^\s\-][^\s]*")),
 ]
 
 # The part of a name that says it holds a secret (API_KEY, api-key, x-api-key,
@@ -35,22 +43,49 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 _SECRET_WORD = r"(?:API[_\-]?KEY|TOKEN(?![A-Za-z])|SECRET|PASSWORD|PASSWD|CREDENTIALS?)"
 _SECRET_KEY = re.compile(r"(?i)" + _SECRET_WORD)
 
-# NAME=value, NAME: value, "name": "value", x-api-key: value. A quoted value
-# runs to its closing quote (spaces included); an unquoted one to whitespace or
-# a quote, so commas and semicolons inside a password are covered.
+# NAME=value, NAME: value, "name": "value", x-api-key: value, and the same
+# with backslash-escaped quotes (NAME=\"value\", \"name\": \"value\") as they
+# appear in raw or truncated JSON lines and JSON-in-JSON tool output.
+#  - a quoted value runs to its matching closing quote (spaces and escaped
+#    quotes included); a quote that never closes on the line is redacted to the
+#    end of the line, so a truncated line cannot leak its tail;
+#  - an unquoted value after "=" or after a quoted JSON key runs to whitespace
+#    or a quote, so commas and semicolons inside a password are covered;
+#  - an unquoted value after a bare "NAME:" (YAML, headers, env listings) runs
+#    to the end of the line, so a password with spaces is covered.
 _ASSIGNMENT = re.compile(
     r"""(?ix)
     (?<![A-Za-z0-9_\-])
     (?P<name>[A-Z0-9_\-]*""" + _SECRET_WORD + r"""[A-Z0-9_\-]*)
+    (?P<sep>(?P<nq>\\*["'])?\s*[:=][ \t]*)
     (?:
-        (?P<qsep>["']?\s*[:=]\s*)(?P<q>["'])(?P<qval>[^\n]*?)(?P=q)
-      | (?P<sep>["']?\s*[:=]\s*)(?P<value>[^\s"']+)
+        (?P<q>["'])(?P<qval>(?:\\.|[^\\\n])*?)(?P=q)
+      | (?P<eo>\\+)(?P<eq>["'])(?P<eval>[^\n]*?)(?P=eo)(?P=eq)
+      | (?P<uo>\\*["'])(?P<uval>[^\n]*)
+      | (?P<value>[^\s"'\\]+(?:\\(?!["'])[^\s"'\\]*)*[^\n]*)
+    )
+    """)
+
+# --token VALUE, --api-key "VALUE", -password VALUE: a secret-named flag and
+# its value separated by whitespace. A value that starts with "-" is the next flag.
+_FLAG = re.compile(
+    r"""(?ix)
+    (?<![A-Za-z0-9_\-])
+    (?P<flag>--?[A-Z0-9_\-]*""" + _SECRET_WORD + r"""[A-Z0-9_\-]*)
+    (?P<sp>[ \t]+)
+    (?:
+        (?P<q>\\*["'])(?P<qval>[^\n]*?)(?P=q)
+      | (?P<value>[^\s"'\-][^\s"']*)
     )
     """)
 
 
 def _has_letter(value: str) -> bool:
     return any(c.isalpha() for c in value)
+
+
+def _plausible(value: str, minimum: int) -> bool:
+    return not value.startswith("[REDACTED:") and len(value) >= minimum and _has_letter(value)
 
 
 def redact(text: str) -> tuple[str, int]:
@@ -69,19 +104,56 @@ def redact(text: str) -> tuple[str, int]:
     def _assign(m: re.Match[str]) -> str:
         nonlocal count
         mark = MARK.format(kind="assignment")
+        head = m.group("name") + m.group("sep")
         if m.group("q") is not None:
-            value = m.group("qval")
-            if value.startswith("[REDACTED:") or len(value) < 4 or not _has_letter(value):
+            if not _plausible(m.group("qval"), 4):
                 return m.group(0)
             count += 1
-            return f"{m.group('name')}{m.group('qsep')}{m.group('q')}{mark}{m.group('q')}"
-        value = m.group("value")
-        if value.startswith("[REDACTED:") or len(value) < 6 or not _has_letter(value):
-            return m.group(0)
-        count += 1
-        return f"{m.group('name')}{m.group('sep')}{mark}"
+            return f"{head}{m.group('q')}{mark}{m.group('q')}"
+        if m.group("eq") is not None:
+            if not _plausible(m.group("eval"), 4):
+                return m.group(0)
+            close = m.group("eo") + m.group("eq")
+            count += 1
+            return f"{head}{close}{mark}{close}"
+        if m.group("uo") is not None:
+            if not _plausible(m.group("uval").rstrip(), 4):
+                return m.group(0)
+            count += 1
+            return f"{head}{m.group('uo')}{mark}"
+        rest = m.group("value")
+        word = re.match(r"[^\s\"'\\]+(?:\\(?![\"'])[^\s\"'\\]*)*", rest).group(0)
+        # The value group runs to the end of the line; text after the first
+        # word is scanned again unless the whole line is redacted.
+        tail = rest[len(word):]
+        yaml_style = m.group("nq") is None and "=" not in m.group("sep")
+        if yaml_style:
+            value = rest.rstrip()
+            if not word.isdigit() and _plausible(value, 6):
+                count += 1
+                return f"{head}{mark}{rest[len(value):]}"
+        elif _plausible(word, 6):
+            count += 1
+            return f"{head}{mark}{_ASSIGNMENT.sub(_assign, tail)}"
+        return f"{head}{word}{_ASSIGNMENT.sub(_assign, tail)}"
 
     text = _ASSIGNMENT.sub(_assign, text)
+
+    def _flag(m: re.Match[str]) -> str:
+        nonlocal count
+        mark = MARK.format(kind="flag")
+        head = m.group("flag") + m.group("sp")
+        if m.group("q") is not None:
+            if not _plausible(m.group("qval"), 4):
+                return m.group(0)
+            count += 1
+            return f"{head}{m.group('q')}{mark}{m.group('q')}"
+        if not _plausible(m.group("value"), 4):
+            return m.group(0)
+        count += 1
+        return f"{head}{mark}"
+
+    text = _FLAG.sub(_flag, text)
     return text, count
 
 

@@ -46,6 +46,12 @@ def fake_secrets() -> dict[str, str]:
         "aws": "AKIA" + "Q7XZQ7XZQ7XZQ7XZ",
         "env": "CLAUDE_CODE_OAUTH_TOKEN=" + "plain" + tail,
         "bearer": "Authorization: Bearer " + "abc" + tail,
+        "stripe_live": "sk_" + "live_" + tail,
+        "stripe_test": "sk_" + "test_" + tail,
+        "stripe_restricted": "rk_" + "live_" + tail,
+        "gitlab": "gl" + "pat-" + tail[:20],
+        "huggingface": "h" + "f_" + tail + "Ab",
+        "npm": "np" + "m_" + tail + "Abcd",
     }
 
 
@@ -322,6 +328,23 @@ class EdgeCaseTest(unittest.TestCase):
         self.assertEqual(s.events, 0)
         self.assertEqual([e["type"] for e in events], ["malformed", "malformed"])
 
+    def test_truncated_line_with_escaped_quote_secret(self):
+        # A transcript cut off mid-line: the raw JSON text holds the secret behind
+        # backslash-escaped quotes, which no JSON parser will unescape for us.
+        plain = "plain" + "Q7xZ" * 6
+        path = self.trial / "transcript.jsonl"
+        lines = path.read_text().splitlines()
+        lines.append('{"type":"user","message":{"content":"export API_KEY=\\"' + plain + '\\" && '
+                     '\\"db_password\\": \\"' + plain + '2')
+        path.write_text("\n".join(lines))
+        out = self.tmp / "out"
+        with redirect_stdout(io.StringIO()):
+            cli(["ingest", str(self.src), "--out", str(out)])
+        events = (out / "events.jsonl").read_text()
+        self.assertNotIn(plain, events)
+        self.assertIn("[REDACTED:assignment]", events)
+        self.assertIn('"malformed"', events)
+
 
 class ClassifyTest(unittest.TestCase):
     def outcome(self, passed=False, timed=False):
@@ -378,8 +401,10 @@ class RedactTest(unittest.TestCase):
     def test_quoted_value_with_spaces_and_unquoted_with_punctuation(self):
         out, n = redact('PASSWORD="correct horse battery" next')
         self.assertEqual((out, n), ('PASSWORD="[REDACTED:assignment]" next', 1))
-        out, n = redact("password: p@ss,w0rd! next")
-        self.assertEqual((out, n), ("password: [REDACTED:assignment] next", 1))
+        out, n = redact('"password": "p@ss,w0rd!" next')
+        self.assertEqual((out, n), ('"password": "[REDACTED:assignment]" next', 1))
+        out, n = redact("PASSWORD=p@ss,w0rd! next")
+        self.assertEqual((out, n), ("PASSWORD=[REDACTED:assignment] next", 1))
         out, n = redact("db_password=semi;colon;pw")
         self.assertEqual((out, n), ("db_password=[REDACTED:assignment]", 1))
 
@@ -390,6 +415,58 @@ class RedactTest(unittest.TestCase):
                      'password: ""']:
             with self.subTest(text=text):
                 self.assertEqual(redact(text), (text, 0))
+
+    def test_escaped_quotes(self):
+        value = "abc" + "Q7xZ" * 4
+        cases = {
+            'TOKEN=\\"' + value + '\\" rest': 'TOKEN=\\"[REDACTED:assignment]\\" rest',
+            '\\"api_key\\": \\"' + value + '\\", \\"n\\": 1':
+                '\\"api_key\\": \\"[REDACTED:assignment]\\", \\"n\\": 1',
+            '"api_key": "' + value + '", "n": 1': '"api_key": "[REDACTED:assignment]", "n": 1',
+            # JSON-in-JSON: two levels of escaping.
+            'SECRET=\\\\\\"' + value + '\\\\\\"': 'SECRET=\\\\\\"[REDACTED:assignment]\\\\\\"',
+            # An escaped quote inside a plain quoted value does not end it.
+            '"password": "a\\"b ' + value + '" next': '"password": "[REDACTED:assignment]" next',
+            # A quote that never closes (truncated line) is redacted to the end of the line.
+            'export TOKEN=\\"' + value + ' more\nnext': 'export TOKEN=\\"[REDACTED:assignment]\nnext',
+        }
+        for text, want in cases.items():
+            with self.subTest(text=text):
+                out, n = redact(text)
+                self.assertNotIn(value, out)
+                self.assertEqual((out, n), (want, 1))
+
+    def test_secret_flags_with_whitespace(self):
+        value = "abc" + "Q7xZ" * 4
+        for text in ["tool --token " + value + " --verbose", "tool --api-key " + value,
+                     "tool --password " + value, 'tool --auth-token "' + value + ' x"',
+                     "mysql -u root -p" + value + " db", "sshpass -p" + value + " ssh host"]:
+            with self.subTest(text=text):
+                out, n = redact(text)
+                self.assertNotIn(value, out)
+                self.assertEqual(n, 1)
+        self.assertEqual(redact("tool --token " + value + " --verbose")[0],
+                         "tool --token [REDACTED:flag] --verbose")
+        # Negative controls: the next flag, counts and flags with no secret name stay.
+        for text in ["tool --token --verbose", "claude --max-tokens 128000", "--password 1234",
+                     "g++ -pthread -O2 main.cpp", "tar -pxf archive.tar", "make -p all"]:
+            with self.subTest(text=text):
+                self.assertEqual(redact(text), (text, 0))
+
+    def test_yaml_style_value_runs_to_end_of_line(self):
+        out, n = redact("password: correct horse battery\nport: 5432")
+        self.assertEqual((out, n), ("password: [REDACTED:assignment]\nport: 5432", 1))
+        out, n = redact("x-api-key: abc" + "Q7xZ" * 4 + "  \nnext")
+        self.assertEqual((out, n), ("x-api-key: [REDACTED:assignment]  \nnext", 1))
+        # Negative controls: numbers and short values stay; a second secret on the
+        # line after a rejected value is still found.
+        for text in ["token: 5", "input_tokens: 5000", "password: no"]:
+            with self.subTest(text=text):
+                self.assertEqual(redact(text), (text, 0))
+        out, n = redact("token: 5 then API_KEY=abc" + "Q7xZ" * 4)
+        self.assertEqual((out, n), ("token: 5 then API_KEY=[REDACTED:assignment]", 1))
+        out, n = redact("A_TOKEN=abcdefgh B_PASSWORD=xyzabcde")
+        self.assertEqual(n, 2)
 
     def test_value_redacts_secret_keys_but_keeps_counts(self):
         red = Redactor()
