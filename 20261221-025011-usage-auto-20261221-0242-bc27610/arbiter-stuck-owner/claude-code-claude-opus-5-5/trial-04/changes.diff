@@ -1,0 +1,476 @@
+ include/lift/arbiter.hpp     |  49 +++++++-
+ src/arbiter.cpp              |  88 +++++++++++++--
+ tests/test_arbiter_lease.cpp | 263 +++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 383 insertions(+), 17 deletions(-)
+
+diff --git a/include/lift/arbiter.hpp b/include/lift/arbiter.hpp
+index 5b02cc4..2336d08 100644
+--- a/include/lift/arbiter.hpp
++++ b/include/lift/arbiter.hpp
+@@ -1,9 +1,12 @@
+ #pragma once
+ 
++#include <chrono>
+ #include <condition_variable>
+ #include <cstddef>
++#include <deque>
+ #include <mutex>
+ #include <optional>
++#include <set>
+ 
+ #include "lift/clock.hpp"
+ #include "lift/fault_log.hpp"
+@@ -16,29 +19,63 @@ using StackerId = unsigned int;
+ //
+ // A stacker calls claim() before it moves a tray onto the lift and release()
+ // once the tray is off it again. Only one stacker may hold the lift at a time.
++//
++// Waiting stackers are served first come, first served. The holder keeps the
++// lift by calling heartbeat() at least once per lease; the control loop calls
++// poll(), which takes the lift away from a holder whose lease has run out.
+ class LiftArbiter {
+  public:
+-  LiftArbiter(const Clock& clock, FaultLog& faults);
++  LiftArbiter(const Clock& clock, FaultLog& faults,
++              std::chrono::milliseconds lease = std::chrono::seconds(2));
++
++  LiftArbiter(const LiftArbiter&) = delete;
++  LiftArbiter& operator=(const LiftArbiter&) = delete;
+ 
+-  // Blocks until the lift is granted to `id`.
++  // Blocks until the lift is granted to `id`. Stackers get the lift in the
++  // order their claim() calls started. If `id` already holds the lift, returns
++  // immediately and keeps the existing grant (the lease is not restarted).
+   void claim(StackerId id);
+ 
+-  // Gives the lift back. Must be called by the stacker that holds it.
+-  void release(StackerId id);
++  // Gives the lift back. Returns true if `id` held the lift and released it;
++  // the next waiting stacker then gets the lift. Returns false otherwise and
++  // leaves the grant unchanged. If `id` lost the lift through lease expiry and
++  // has not called claim() since, also raises LIFT_STALE_RELEASE.
++  bool release(StackerId id);
++
++  // Restarts the lease and returns true if `id` holds the lift; returns false
++  // otherwise.
++  bool heartbeat(StackerId id);
++
++  // Called by the control loop. If more than `lease` has passed since the
++  // holder was granted the lift or last sent a heartbeat, takes the lift away,
++  // raises LIFT_LEASE_EXPIRED and grants the lift to the next waiting stacker.
++  // Never blocks waiting for the lift.
++  void poll();
+ 
+   // The stacker that holds the lift, if any.
+   std::optional<StackerId> holder() const;
+ 
+-  // Number of stackers blocked in claim().
++  // Number of stackers blocked in claim() that have not been granted the lift.
+   std::size_t waiting() const;
+ 
+  private:
++  struct Waiter {
++    StackerId id;
++    bool granted = false;
++  };
++
++  // Requires mutex_. Hands the lift to the first waiter, or leaves it free.
++  void grant_next_locked();
++
+   const Clock& clock_;
+   FaultLog& faults_;
++  const std::chrono::milliseconds lease_;
+   mutable std::mutex mutex_;
+   std::condition_variable cv_;
+   std::optional<StackerId> holder_;
+-  std::size_t waiting_ = 0;
++  Clock::time_point lease_start_{};
++  std::deque<Waiter*> queue_;     // blocked claim() calls, oldest first
++  std::set<StackerId> expired_;   // lost the lift by expiry, not claimed since
+ };
+ 
+ }  // namespace lift
+diff --git a/src/arbiter.cpp b/src/arbiter.cpp
+index d7e86d0..ab81d85 100644
+--- a/src/arbiter.cpp
++++ b/src/arbiter.cpp
+@@ -1,25 +1,91 @@
+ #include "lift/arbiter.hpp"
+ 
++#include <stdexcept>
++#include <string>
++
+ namespace lift {
+ 
+-LiftArbiter::LiftArbiter(const Clock& clock, FaultLog& faults)
+-    : clock_(clock), faults_(faults) {}
++LiftArbiter::LiftArbiter(const Clock& clock, FaultLog& faults,
++                         std::chrono::milliseconds lease)
++    : clock_(clock), faults_(faults), lease_(lease) {
++  if (lease < std::chrono::milliseconds::zero()) {
++    throw std::invalid_argument("LiftArbiter: lease must not be negative");
++  }
++}
++
++void LiftArbiter::grant_next_locked() {
++  if (queue_.empty()) {
++    holder_.reset();
++    return;
++  }
++  Waiter* next = queue_.front();
++  queue_.pop_front();
++  next->granted = true;
++  holder_ = next->id;
++  lease_start_ = clock_.now();
++}
+ 
+ void LiftArbiter::claim(StackerId id) {
+   std::unique_lock lock(mutex_);
+-  ++waiting_;
+-  cv_.wait(lock, [&] { return !holder_.has_value(); });
+-  --waiting_;
+-  holder_ = id;
++  expired_.erase(id);
++  if (holder_ == id) return;
++
++  Waiter self{id};
++  queue_.push_back(&self);
++  if (!holder_.has_value()) {
++    // Lift is free, so the queue was empty; this grants it to us.
++    grant_next_locked();
++  }
++  cv_.wait(lock, [&] { return self.granted; });
++  // `self` is no longer in queue_: grant_next_locked() removed it.
+ }
+ 
+-void LiftArbiter::release(StackerId id) {
++bool LiftArbiter::release(StackerId id) {
++  bool stale = false;
+   {
+     std::lock_guard lock(mutex_);
+-    (void)id;  // TODO(LIFT-187): check that the caller holds the lift.
+-    holder_.reset();
++    if (holder_ != id) {
++      stale = expired_.count(id) != 0;
++    } else {
++      grant_next_locked();
++      cv_.notify_all();
++      return true;
++    }
++  }
++  if (stale) {
++    faults_.raise("LIFT_STALE_RELEASE",
++                  "stacker " + std::to_string(id) +
++                      " released the lift after its lease expired; release "
++                      "ignored");
++  }
++  return false;
++}
++
++bool LiftArbiter::heartbeat(StackerId id) {
++  std::lock_guard lock(mutex_);
++  if (holder_ != id) return false;
++  lease_start_ = clock_.now();
++  return true;
++}
++
++void LiftArbiter::poll() {
++  StackerId expired_id;
++  std::optional<StackerId> next;
++  {
++    std::lock_guard lock(mutex_);
++    if (!holder_.has_value()) return;
++    if (clock_.now() - lease_start_ <= lease_) return;
++    expired_id = *holder_;
++    expired_.insert(expired_id);
++    grant_next_locked();
++    next = holder_;
++    cv_.notify_all();
+   }
+-  cv_.notify_one();
++  std::string message = "stacker " + std::to_string(expired_id) +
++                        " did not renew its lift lease within " +
++                        std::to_string(lease_.count()) + " ms; lift ";
++  message += next ? "granted to stacker " + std::to_string(*next) : "is free";
++  faults_.raise("LIFT_LEASE_EXPIRED", message);
+ }
+ 
+ std::optional<StackerId> LiftArbiter::holder() const {
+@@ -29,7 +95,7 @@ std::optional<StackerId> LiftArbiter::holder() const {
+ 
+ std::size_t LiftArbiter::waiting() const {
+   std::lock_guard lock(mutex_);
+-  return waiting_;
++  return queue_.size();
+ }
+ 
+ }  // namespace lift
+diff --git a/tests/test_arbiter_lease.cpp b/tests/test_arbiter_lease.cpp
+new file mode 100644
+index 0000000..0790f98
+--- /dev/null
++++ b/tests/test_arbiter_lease.cpp
+@@ -0,0 +1,263 @@
++// FIFO ordering, leases, recovery and stale releases (LIFT-214). Run with ctest.
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <mutex>
++#include <string>
++#include <string_view>
++#include <thread>
++#include <utility>
++#include <vector>
++
++#include "lift/arbiter.hpp"
++#include "lift/stacker.hpp"
++
++namespace {
++
++using namespace std::chrono_literals;
++
++struct FakeClock : lift::Clock {
++  std::atomic<long long> ms{0};
++  time_point now() const override { return time_point{} + std::chrono::milliseconds(ms.load()); }
++  void advance(std::chrono::milliseconds d) { ms += d.count(); }
++};
++
++struct Fault {
++  std::string code, message;
++};
++
++// Records faults and, like the real console, calls back into the arbiter.
++struct RecordingFaults : lift::FaultLog {
++  lift::LiftArbiter* arbiter = nullptr;
++  std::mutex m;
++  std::vector<Fault> faults;
++  void raise(std::string_view code, std::string_view message) override {
++    if (arbiter) {
++      (void)arbiter->holder();
++      (void)arbiter->waiting();
++    }
++    std::lock_guard lock(m);
++    faults.push_back({std::string(code), std::string(message)});
++  }
++  std::vector<Fault> take() {
++    std::lock_guard lock(m);
++    return std::exchange(faults, {});
++  }
++};
++
++int failures = 0;
++
++void expect(bool ok, const char* what) {
++  if (!ok) {
++    std::fprintf(stderr, "FAILED: %s\n", what);
++    ++failures;
++  }
++}
++
++template <class Pred>
++bool eventually(Pred pred) {
++  for (int i = 0; i < 5000; ++i) {
++    if (pred()) return true;
++    std::this_thread::sleep_for(1ms);
++  }
++  return pred();
++}
++
++void test_fifo() {
++  FakeClock clock;
++  RecordingFaults faults;
++  lift::LiftArbiter arbiter(clock, faults);
++  faults.arbiter = &arbiter;
++
++  arbiter.claim(1);
++  std::mutex m;
++  std::vector<lift::StackerId> order;
++  std::vector<std::thread> threads;
++  for (lift::StackerId id = 2; id <= 6; ++id) {
++    threads.emplace_back([&, id] {
++      arbiter.claim(id);
++      {
++        std::lock_guard lock(m);
++        order.push_back(id);
++      }
++      arbiter.release(id);
++    });
++    std::size_t expected = id - 1;
++    expect(eventually([&] { return arbiter.waiting() == expected; }),
++           "claimers queue up one after another");
++  }
++  expect(arbiter.release(1), "holder release returns true");
++  for (auto& t : threads) t.join();
++  expect((order == std::vector<lift::StackerId>{2, 3, 4, 5, 6}), "lift granted in claim order");
++  expect(!arbiter.holder().has_value(), "lift free at the end");
++  expect(arbiter.waiting() == 0, "nobody waiting at the end");
++  expect(faults.take().empty(), "no faults in normal operation");
++}
++
++void test_no_barging() {
++  // A stacker that releases and immediately claims again goes to the back.
++  FakeClock clock;
++  RecordingFaults faults;
++  lift::LiftArbiter arbiter(clock, faults);
++  arbiter.claim(1);
++  std::thread t2([&] { arbiter.claim(2); });
++  expect(eventually([&] { return arbiter.waiting() == 1; }), "stacker 2 waiting");
++  arbiter.release(1);
++  expect(arbiter.holder() == 2u, "release hands the lift directly to the waiter");
++  std::thread t1([&] { arbiter.claim(1); });
++  expect(eventually([&] { return arbiter.waiting() == 1; }), "stacker 1 waits behind 2");
++  t2.join();
++  expect(arbiter.holder() == 2u, "stacker 2 still holds");
++  expect(arbiter.release(2), "stacker 2 releases");
++  t1.join();
++  expect(arbiter.holder() == 1u, "stacker 1 gets it next");
++  arbiter.release(1);
++}
++
++void test_reentrant_claim() {
++  FakeClock clock;
++  RecordingFaults faults;
++  lift::LiftArbiter arbiter(clock, faults, 100ms);
++  arbiter.claim(1);
++  clock.advance(80ms);
++  arbiter.claim(1);  // must not block
++  expect(arbiter.holder() == 1u, "re-claim keeps the grant");
++  expect(arbiter.waiting() == 0, "re-claim does not queue");
++  expect(arbiter.release(1), "single release frees the lift");
++  expect(!arbiter.holder().has_value(), "lift free");
++}
++
++void test_heartbeat_and_expiry() {
++  FakeClock clock;
++  RecordingFaults faults;
++  lift::LiftArbiter arbiter(clock, faults, 1000ms);
++  faults.arbiter = &arbiter;
++
++  expect(!arbiter.heartbeat(1), "heartbeat with free lift is false");
++  arbiter.poll();  // free lift: nothing happens
++  arbiter.claim(1);
++  expect(!arbiter.heartbeat(2), "heartbeat by non-holder is false");
++
++  clock.advance(1000ms);
++  arbiter.poll();
++  expect(arbiter.holder() == 1u, "exactly lease is still valid");
++  expect(arbiter.heartbeat(1), "heartbeat by holder is true");
++  clock.advance(1000ms);
++  arbiter.poll();
++  expect(arbiter.holder() == 1u, "heartbeat restarted the lease");
++  clock.advance(1ms);
++  expect(faults.take().empty(), "no faults before expiry");
++  arbiter.poll();
++  expect(!arbiter.holder().has_value(), "expired lease frees the lift");
++  auto f = faults.take();
++  expect(f.size() == 1 && f[0].code == "LIFT_LEASE_EXPIRED", "LIFT_LEASE_EXPIRED raised");
++  expect(!f.empty() && f[0].message.find("stacker 1") != std::string::npos,
++         "expiry message names the stacker");
++  expect(!arbiter.heartbeat(1), "heartbeat after expiry is false");
++  arbiter.poll();
++  expect(faults.take().empty(), "poll on free lift raises nothing");
++}
++
++void test_expiry_hands_over_and_stale_release() {
++  FakeClock clock;
++  RecordingFaults faults;
++  lift::LiftArbiter arbiter(clock, faults, 500ms);
++  faults.arbiter = &arbiter;
++
++  arbiter.claim(1);  // stacker 1 "faults" and never releases
++  std::thread t2([&] { arbiter.claim(2); });
++  std::thread t3;
++  expect(eventually([&] { return arbiter.waiting() == 1; }), "stacker 2 waiting");
++  t3 = std::thread([&] { arbiter.claim(3); });
++  expect(eventually([&] { return arbiter.waiting() == 2; }), "stacker 3 waiting");
++
++  clock.advance(501ms);
++  arbiter.poll();
++  t2.join();
++  expect(arbiter.holder() == 2u, "expiry grants the lift to the first waiter");
++  expect(arbiter.waiting() == 1, "stacker 3 still waiting");
++  auto f = faults.take();
++  expect(f.size() == 1 && f[0].code == "LIFT_LEASE_EXPIRED", "expiry fault raised");
++
++  clock.advance(400ms);
++  arbiter.poll();
++  expect(arbiter.holder() == 2u, "new holder's lease started at grant");
++
++  // Stacker 1's controller comes back and releases: must not free the lift.
++  expect(!arbiter.release(1), "stale release returns false");
++  expect(arbiter.holder() == 2u, "stale release leaves the grant unchanged");
++  f = faults.take();
++  expect(f.size() == 1 && f[0].code == "LIFT_STALE_RELEASE", "LIFT_STALE_RELEASE raised");
++  expect(!f.empty() && f[0].message.find("stacker 1") != std::string::npos,
++         "stale message names the stacker");
++
++  // A release by a stacker that never had the lift is just false.
++  expect(!arbiter.release(9), "release by non-holder returns false");
++  expect(faults.take().empty(), "no fault for plain non-holder release");
++
++  expect(arbiter.release(2), "holder release");
++  t3.join();
++  expect(arbiter.holder() == 3u, "stacker 3 gets the lift");
++
++  // After stacker 1 claims again, its old expiry no longer counts.
++  std::thread t1([&] { arbiter.claim(1); });
++  expect(eventually([&] { return arbiter.waiting() == 1; }), "stacker 1 waiting again");
++  expect(!arbiter.release(1), "release by waiting stacker returns false");
++  expect(faults.take().empty(), "no stale fault after a fresh claim");
++  arbiter.release(3);
++  t1.join();
++  expect(arbiter.holder() == 1u, "stacker 1 holds again");
++  expect(arbiter.release(1), "stacker 1 releases normally");
++}
++
++void test_stacker_unchanged() {
++  // The motion team's Stacker works without heartbeats while the control loop
++  // polls, as long as each transfer is shorter than the lease.
++  lift::SteadyClock clock;
++  RecordingFaults faults;
++  lift::LiftArbiter arbiter(clock, faults, 2s);
++  faults.arbiter = &arbiter;
++  std::atomic<bool> stop{false};
++  std::thread loop([&] {
++    while (!stop) {
++      arbiter.poll();
++      std::this_thread::sleep_for(1ms);
++    }
++  });
++  std::atomic<int> inside{0}, moves{0};
++  std::atomic<bool> overlap{false};
++  std::vector<std::thread> threads;
++  for (lift::StackerId id = 1; id <= 4; ++id) {
++    threads.emplace_back([&, id] {
++      lift::Stacker s(id, arbiter);
++      for (int i = 0; i < 200; ++i) {
++        s.transfer_tray([&] {
++          if (++inside != 1) overlap = true;
++          ++moves;
++          --inside;
++        });
++      }
++    });
++  }
++  for (auto& t : threads) t.join();
++  stop = true;
++  loop.join();
++  expect(!overlap, "only one stacker on the lift at a time");
++  expect(moves == 800, "all transfers done");
++  expect(!arbiter.holder().has_value(), "lift free after transfers");
++  expect(faults.take().empty(), "no faults with short transfers");
++}
++
++}  // namespace
++
++int main() {
++  test_fifo();
++  test_no_barging();
++  test_reentrant_claim();
++  test_heartbeat_and_expiry();
++  test_expiry_hands_over_and_stale_release();
++  test_stacker_unchanged();
++  if (failures == 0) std::puts("all lease checks passed");
++  return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
++}
