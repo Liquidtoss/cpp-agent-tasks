@@ -15,7 +15,7 @@ Five tasks, one per area, run with Claude models only. This comes before the sta
 - [x] Final run: 10 trials per model on all five tasks, with the count fixed in advance. Each task gets 5 per model before any gets 10. The aim is 3 to 7 passes out of 10; a task that turns out easier or harder is reported that way.
   - Done December 22: Sonnet 5.6 passed 48 of 50 and Opus 5.6 passed 50 of 50. The aim was missed: the tasks are easier than planned. See [results.md](results.md).
 - [x] `FAILURES.md` for each task, results in the README and `docs/results.md`.
-- [ ] A walkthrough with diagrams.
+- [x] A walkthrough with diagrams (a private document for Amin).
 
 The original plan for 25 tasks follows. Work through its stages in order and tick boxes as they're done. Results come first, because real numbers matter more than more tasks.
 
