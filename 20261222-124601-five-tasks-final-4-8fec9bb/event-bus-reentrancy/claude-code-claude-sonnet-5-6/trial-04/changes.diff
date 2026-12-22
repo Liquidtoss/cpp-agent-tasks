@@ -1,0 +1,755 @@
+ include/bus/event_bus.hpp     |  51 +++++----
+ src/event_bus.cpp             | 236 +++++++++++++++++++++++++++++++++++++-----
+ tests/test_bus_allocation.cpp |  41 ++++++++
+ tests/test_bus_reentrancy.cpp | 172 ++++++++++++++++++++++++++++++
+ tests/test_bus_threads.cpp    | 147 ++++++++++++++++++++++++++
+ 5 files changed, 601 insertions(+), 46 deletions(-)
+
+diff --git a/include/bus/event_bus.hpp b/include/bus/event_bus.hpp
+index 5ee62f8..2a9d150 100644
+--- a/include/bus/event_bus.hpp
++++ b/include/bus/event_bus.hpp
+@@ -4,6 +4,7 @@
+ #include <cstdint>
+ #include <functional>
+ #include <map>
++#include <memory>
+ #include <vector>
+ 
+ #include "bus/event.hpp"
+@@ -12,8 +13,13 @@ namespace bus {
+ 
+ class EventBus;
+ 
++namespace detail {
++struct BusState;
++struct Node;
++}  // namespace detail
++
+ // Keeps one handler subscribed. Destroying or resetting it unsubscribes the
+-// handler. Move-only.
++// handler. Move-only. One object must not be used by two threads at once.
+ class Subscription {
+  public:
+   Subscription() = default;
+@@ -23,7 +29,15 @@ class Subscription {
+   Subscription(const Subscription&) = delete;
+   Subscription& operator=(const Subscription&) = delete;
+ 
+-  // Unsubscribes the handler. Does nothing if it isn't subscribed.
++  // Unsubscribes the handler. Does nothing if this object holds none.
++  //
++  // On return, the handler is never called again. It and its captures have been
++  // destroyed, waiting for other threads if necessary, with these exceptions:
++  // - On a thread that is running a handler of this bus, reset() never waits. A
++  //   handler that is still running is destroyed by the thread that makes its
++  //   last running call, when that call returns.
++  // - Called from the destructor of the handler's own captures, it can't wait
++  //   for that destruction to finish.
+   void reset();
+ 
+   // True while the handler is subscribed.
+@@ -31,24 +45,29 @@ class Subscription {
+ 
+  private:
+   friend class EventBus;
+-  Subscription(EventBus* bus, Topic topic, std::uint64_t id) : bus_(bus), topic_(topic), id_(id) {}
++  Subscription(std::shared_ptr<detail::BusState> state, std::shared_ptr<detail::Node> node);
+ 
+-  EventBus* bus_ = nullptr;
+-  Topic topic_ = 0;
+-  std::uint64_t id_ = 0;
++  std::shared_ptr<detail::BusState> state_;
++  std::shared_ptr<detail::Node> node_;
+ };
+ 
++// Any thread may use the bus, and so may handlers and the destructors of their
++// captures. A handler may be running on several threads at once.
+ class EventBus {
+  public:
+   using Handler = std::function<void(const Event&)>;
+ 
+-  EventBus() = default;
+-  ~EventBus() = default;
++  EventBus();
++  // Unsubscribes every handler, as Subscription::reset() does. Publishes in
++  // progress call no more handlers.
++  ~EventBus();
+   EventBus(const EventBus&) = delete;
+   EventBus& operator=(const EventBus&) = delete;
+ 
+   // Calls `handler` for every event published on `topic` until the returned
+-  // Subscription is reset or destroyed.
++  // Subscription is reset or destroyed. Publishes already in progress don't call
++  // it. While the bus is being destroyed, the handler is not subscribed and an
++  // inactive Subscription is returned.
+   [[nodiscard]] Subscription subscribe(Topic topic, int priority, Handler handler);
+ 
+   // Calls the topic's handlers, highest priority first. Handlers with the same
+@@ -59,18 +78,8 @@ class EventBus {
+   std::size_t subscriber_count(Topic topic) const;
+ 
+  private:
+-  friend class Subscription;
+-
+-  struct Entry {
+-    std::uint64_t id;
+-    int priority;
+-    Handler handler;
+-  };
+-
+-  void unsubscribe(Topic topic, std::uint64_t id);
+-
+-  std::map<Topic, std::vector<Entry>> topics_;
+-  std::uint64_t next_id_ = 1;
++  // Shared with Subscriptions and publishes in progress, which may outlive the bus.
++  std::shared_ptr<detail::BusState> state_;
+ };
+ 
+ }  // namespace bus
+diff --git a/src/event_bus.cpp b/src/event_bus.cpp
+index 51689cb..efab8e3 100644
+--- a/src/event_bus.cpp
++++ b/src/event_bus.cpp
+@@ -1,52 +1,238 @@
+ #include "bus/event_bus.hpp"
+ 
+-#include <algorithm>
++#include <condition_variable>
++#include <mutex>
+ #include <utility>
+ 
+ namespace bus {
++namespace detail {
+ 
+-Subscription::Subscription(Subscription&& other) noexcept
+-    : bus_(std::exchange(other.bus_, nullptr)), topic_(other.topic_), id_(other.id_) {}
++// A handler's place in its topic: highest priority first, then subscription order.
++struct Key {
++  int priority;
++  std::uint64_t id;
++
++  bool operator<(const Key& other) const {
++    return priority != other.priority ? priority > other.priority : id < other.id;
++  }
++};
++
++// Everything but `handler` is guarded by BusState::mutex, or never changes once
++// the node is shared.
++struct Node {
++  EventBus::Handler handler;
++  Topic topic = 0;
++  Key key{};
++  int running = 0;         // calls in progress, on all threads
++  bool subscribed = true;  // once false, no new call starts
++  bool claimed = false;    // a thread has taken on destroying the handler
++  bool destroyed = false;  // the handler and its captures are gone
++};
++
++namespace {
++
++// What this thread is doing for a bus: calling a handler or destroying one. The
++// frames live on the stack, so publishing allocates nothing.
++struct Frame {
++  Frame(const BusState* s, const Node* n, bool d) : state(s), node(n), destroying(d), outer(top) {
++    top = this;
++  }
++  ~Frame() { top = outer; }
++  Frame(const Frame&) = delete;
++  Frame& operator=(const Frame&) = delete;
++
++  const BusState* const state;
++  const Node* const node;
++  const bool destroying;
++  Frame* const outer;
++
++  static thread_local Frame* top;
++};
++
++thread_local Frame* Frame::top = nullptr;
++
++bool running_a_handler_of(const BusState* state) {
++  for (const Frame* f = Frame::top; f != nullptr; f = f->outer) {
++    if (f->state == state && !f->destroying) return true;
++  }
++  return false;
++}
++
++bool destroying_on_this_thread(const Node* node) {
++  for (const Frame* f = Frame::top; f != nullptr; f = f->outer) {
++    if (f->node == node && f->destroying) return true;
++  }
++  return false;
++}
++
++std::size_t destructions_on_this_thread(const BusState* state) {
++  std::size_t n = 0;
++  for (const Frame* f = Frame::top; f != nullptr; f = f->outer) {
++    if (f->state == state && f->destroying) ++n;
++  }
++  return n;
++}
++
++}  // namespace
++
++// The mutex is never held while user code runs: not during a handler, and not
++// during the destructor of anything a handler captured.
++struct BusState {
++  using Entries = std::map<Key, std::shared_ptr<Node>>;
++  using Lock = std::unique_lock<std::mutex>;
++
++  std::mutex mutex;
++  std::condition_variable destroyed;  // signalled after each handler is destroyed
++  std::map<Topic, Entries> topics;    // subscribed handlers only
++  std::uint64_t next_id = 1;
++  std::size_t alive = 0;  // handlers not yet destroyed, subscribed or not
++  bool closed = false;    // the bus is being, or has been, destroyed
++
++  // Destroys the handler if it is unsubscribed, idle and not already claimed.
++  // Unlocks while the destructors run.
++  void destroy_if_idle(Lock& lock, Node& node) {
++    if (node.subscribed || node.running != 0 || node.claimed) return;
++    node.claimed = true;
++    {
++      EventBus::Handler doomed;
++      doomed.swap(node.handler);
++      lock.unlock();
++      const Frame frame(this, &node, true);
++      doomed = nullptr;
++    }
++    lock.lock();
++    node.destroyed = true;
++    --alive;
++    destroyed.notify_all();
++  }
++
++  void unsubscribe(Node& node) {
++    Lock lock(mutex);
++    if (node.subscribed) {
++      node.subscribed = false;
++      topics.find(node.topic)->second.erase(node.key);
++    }
++    destroy_if_idle(lock, node);
++    if (running_a_handler_of(this) || destroying_on_this_thread(&node)) return;
++    destroyed.wait(lock, [&] { return node.destroyed; });
++  }
++
++  void close() {
++    std::map<Topic, Entries> removed;  // outlives the lock
++    Lock lock(mutex);
++    closed = true;
++    removed.swap(topics);
++    for (auto& [topic, entries] : removed) {
++      for (auto& [key, node] : entries) node->subscribed = false;
++    }
++    for (auto& [topic, entries] : removed) {
++      for (auto& [key, node] : entries) destroy_if_idle(lock, *node);
++    }
++    if (running_a_handler_of(this)) return;
++    // This also covers handlers unsubscribed earlier that haven't finished. If a
++    // capture's destructor is destroying the bus, that handler can't be waited for.
++    const std::size_t own = destructions_on_this_thread(this);
++    destroyed.wait(lock, [&] { return alive == own; });
++  }
++
++  void publish(const Event& event) {
++    std::shared_ptr<Node> node;  // outlives the lock
++    Lock lock(mutex);
++    const std::uint64_t first_too_new = next_id;
++    Key previous{};
++    for (bool first = true;; first = false) {
++      // Look the position up again each time: anything may have changed while
++      // the mutex was unlocked.
++      const auto topic = topics.find(event.topic);
++      if (topic == topics.end()) return;
++      const Entries& entries = topic->second;
++      auto it = first ? entries.begin() : entries.upper_bound(previous);
++      while (it != entries.end() && it->first.id >= first_too_new) ++it;
++      if (it == entries.end()) return;
++      previous = it->first;
++      node = it->second;
++      ++node->running;
++      lock.unlock();
++
++      const auto finish = [&] {
++        lock.lock();
++        --node->running;
++        destroy_if_idle(lock, *node);
++      };
++      try {
++        const Frame frame(this, node.get(), false);
++        node->handler(event);
++      } catch (...) {
++        finish();
++        throw;
++      }
++      finish();
++    }
++  }
++};
++
++}  // namespace detail
++
++Subscription::Subscription(std::shared_ptr<detail::BusState> state,
++                           std::shared_ptr<detail::Node> node)
++    : state_(std::move(state)), node_(std::move(node)) {}
++
++Subscription::Subscription(Subscription&& other) noexcept = default;
+ 
+ Subscription& Subscription::operator=(Subscription&& other) noexcept {
+   if (this != &other) {
+-    reset();
+-    bus_ = std::exchange(other.bus_, nullptr);
+-    topic_ = other.topic_;
+-    id_ = other.id_;
++    // Take the new handler before releasing the old one, whose destructors may
++    // use, or destroy, either object.
++    Subscription old(std::move(other));
++    state_.swap(old.state_);
++    node_.swap(old.node_);
+   }
+   return *this;
+ }
+ 
+ void Subscription::reset() {
+-  if (bus_ != nullptr) std::exchange(bus_, nullptr)->unsubscribe(topic_, id_);
++  // This object keeps its reference: if this call can't wait for the handler to be
++  // destroyed, a later one on another thread still has to. The handler's
++  // destructors may reset or destroy this object, so work from copies.
++  const auto state = state_;
++  const auto node = node_;
++  if (node) state->unsubscribe(*node);
+ }
+ 
+-bool Subscription::active() const { return bus_ != nullptr; }
++bool Subscription::active() const {
++  if (!node_) return false;
++  const std::lock_guard lock(state_->mutex);
++  return node_->subscribed;
++}
++
++EventBus::EventBus() : state_(std::make_shared<detail::BusState>()) {}
++
++EventBus::~EventBus() { state_->close(); }
+ 
+ Subscription EventBus::subscribe(Topic topic, int priority, Handler handler) {
+-  auto& entries = topics_[topic];
+-  const auto pos = std::find_if(entries.begin(), entries.end(),
+-                                [&](const Entry& e) { return e.priority < priority; });
+-  const std::uint64_t id = next_id_++;
+-  entries.insert(pos, Entry{id, priority, std::move(handler)});
+-  return Subscription(this, topic, id);
++  // Declared before the lock, so that on failure the handler is destroyed unlocked.
++  auto node = std::make_shared<detail::Node>();
++  node->handler.swap(handler);
++  node->topic = topic;
++  const std::lock_guard lock(state_->mutex);
++  if (state_->closed) return {};
++  node->key = {priority, state_->next_id};
++  state_->topics[topic].emplace(node->key, node);
++  ++state_->next_id;
++  ++state_->alive;
++  return Subscription(state_, std::move(node));
+ }
+ 
+ void EventBus::publish(const Event& event) {
+-  const auto it = topics_.find(event.topic);
+-  if (it == topics_.end()) return;
+-  for (const Entry& entry : it->second) entry.handler(event);
++  // A handler may destroy the bus, so keep the state alive and don't use `this`.
++  const auto state = state_;
++  state->publish(event);
+ }
+ 
+ std::size_t EventBus::subscriber_count(Topic topic) const {
+-  const auto it = topics_.find(topic);
+-  return it == topics_.end() ? 0 : it->second.size();
+-}
+-
+-void EventBus::unsubscribe(Topic topic, std::uint64_t id) {
+-  auto& entries = topics_[topic];
+-  std::erase_if(entries, [&](const Entry& e) { return e.id == id; });
++  const std::lock_guard lock(state_->mutex);
++  const auto it = state_->topics.find(topic);
++  return it == state_->topics.end() ? 0 : it->second.size();
+ }
+ 
+ }  // namespace bus
+diff --git a/tests/test_bus_allocation.cpp b/tests/test_bus_allocation.cpp
+new file mode 100644
+index 0000000..0419fde
+--- /dev/null
++++ b/tests/test_bus_allocation.cpp
+@@ -0,0 +1,41 @@
++// publish() must not allocate, even when nested and unsubscribing.
++#include <cstdio>
++#include <cstdlib>
++#include <new>
++
++#include "bus/event_bus.hpp"
++
++namespace {
++bool counting = false;
++int allocations = 0;
++}  // namespace
++
++void* operator new(std::size_t size) {
++  if (counting) ++allocations;
++  if (void* p = std::malloc(size ? size : 1)) return p;
++  throw std::bad_alloc();
++}
++void operator delete(void* p) noexcept { std::free(p); }
++void operator delete(void* p, std::size_t) noexcept { std::free(p); }
++
++int main() {
++  bus::EventBus bus;
++  bus::Subscription subs[100];
++  int depth = 0;
++  for (auto& s : subs) s = bus.subscribe(1, 0, [](const bus::Event&) {});
++  // Only this handler recurses, so the number of calls stays linear in the depth.
++  bus::Subscription nest = bus.subscribe(1, 2, [&](const bus::Event& e) {
++    if (depth < 20) {
++      ++depth;
++      bus.publish(e);
++      --depth;
++    }
++  });
++  bus::Subscription once;
++  once = bus.subscribe(1, 1, [&](const bus::Event&) { once.reset(); });
++  counting = true;
++  bus.publish({1, 0});
++  counting = false;
++  if (allocations != 0) std::fprintf(stderr, "FAILED: %d allocations\n", allocations);
++  return allocations == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
++}
+diff --git a/tests/test_bus_reentrancy.cpp b/tests/test_bus_reentrancy.cpp
+new file mode 100644
+index 0000000..29d8e7b
+--- /dev/null
++++ b/tests/test_bus_reentrancy.cpp
+@@ -0,0 +1,172 @@
++// Handlers and capture destructors that change the bus, on one thread.
++#include <cstdio>
++#include <cstdlib>
++#include <functional>
++#include <memory>
++#include <stdexcept>
++#include <string>
++
++#include "bus/event_bus.hpp"
++
++namespace {
++
++int failures = 0;
++
++#define EXPECT(cond)                                                     \
++  do {                                                                   \
++    if (!(cond)) {                                                       \
++      std::fprintf(stderr, "FAILED line %d: %s\n", __LINE__, #cond);     \
++      ++failures;                                                        \
++    }                                                                    \
++  } while (0)
++
++// Runs a function when destroyed. Captured by handlers to observe destruction.
++struct OnDestroy {
++  std::function<void()> run;
++  ~OnDestroy() {
++    if (run) run();
++  }
++};
++std::shared_ptr<OnDestroy> on_destroy(std::function<void()> f) {
++  return std::shared_ptr<OnDestroy>(new OnDestroy{std::move(f)});
++}
++
++void one_shot_resubscribes() {
++  bus::EventBus bus;
++  bus::Subscription sub;
++  int old_calls = 0, new_calls = 0;
++  bool destroyed = false;
++  sub = bus.subscribe(1, 0, [&, token = on_destroy([&] { destroyed = true; })](const bus::Event&) {
++    ++old_calls;
++    sub = bus.subscribe(1, 0, [&](const bus::Event&) { ++new_calls; });
++    EXPECT(!destroyed);  // still running
++  });
++  bus.publish({1, 0});
++  EXPECT(destroyed && old_calls == 1 && new_calls == 0);
++  bus.publish({1, 0});
++  EXPECT(old_calls == 1 && new_calls == 1);
++}
++
++void unsubscribe_others_and_self_while_nested() {
++  bus::EventBus bus;
++  std::string calls;
++  bool self_destroyed = false, other_destroyed = false;
++  bus::Subscription self, other, last;
++  int depth = 0;
++  self = bus.subscribe(1, 2, [&, t = on_destroy([&] { self_destroyed = true; })](const bus::Event&) {
++    calls += 's';
++    if (depth++ == 0) {
++      bus.publish({1, 0});  // nested: calls self again, then the others
++      EXPECT(!self_destroyed);
++    } else {
++      self.reset();
++      other.reset();
++      EXPECT(other_destroyed && !self_destroyed);
++      EXPECT(bus.subscriber_count(1) == 1);
++    }
++  });
++  other = bus.subscribe(1, 1, [&, t = on_destroy([&] { other_destroyed = true; })](
++                                  const bus::Event&) { calls += 'o'; });
++  // The handler that runs next sees that `self` has already been destroyed.
++  last = bus.subscribe(1, 0, [&](const bus::Event&) { calls += self_destroyed ? 'L' : 'l'; });
++  bus.publish({1, 0});
++  EXPECT(calls == "sslL");
++  EXPECT(self_destroyed);
++}
++
++void destroy_bus_from_handler() {
++  auto bus = std::make_unique<bus::EventBus>();
++  int later = 0;
++  bool first_destroyed = false, second_destroyed = false;
++  bus::Subscription a = bus->subscribe(
++      1, 1, [&, t = on_destroy([&] { first_destroyed = true; })](const bus::Event&) {
++        bus.reset();
++        EXPECT(second_destroyed && !first_destroyed);
++      });
++  bus::Subscription b = bus->subscribe(
++      1, 0, [&, t = on_destroy([&] { second_destroyed = true; })](const bus::Event&) { ++later; });
++  bus->publish({1, 0});
++  EXPECT(first_destroyed && later == 0);
++  EXPECT(!a.active() && !b.active());
++  a.reset();
++}
++
++void destructors_use_the_bus() {
++  auto bus = std::make_unique<bus::EventBus>();
++  int calls = 0;
++  bus::Subscription added;
++  bus::Subscription sub = bus->subscribe(1, 0, [t = on_destroy([&] {
++                                           added = bus->subscribe(
++                                               2, 0, [&](const bus::Event&) { ++calls; });
++                                           bus->publish({2, 0});
++                                         })](const bus::Event&) {});
++  sub.reset();
++  EXPECT(calls == 1 && added.active());
++
++  bus::Subscription killer =
++      bus->subscribe(3, 0, [t = on_destroy([&] { bus.reset(); })](const bus::Event&) {});
++  killer.reset();
++  EXPECT(!bus && !added.active());
++}
++
++// A handler owns its own Subscription, so destroying it resets itself.
++void handler_owns_its_subscription() {
++  for (const bool destroy_bus : {false, true}) {
++    auto bus = std::make_unique<bus::EventBus>();
++    auto owned = std::make_shared<bus::Subscription>();
++    std::weak_ptr<bus::Subscription> watch = owned;
++    *owned = bus->subscribe(1, 0, [owned](const bus::Event&) {});
++    bus::Subscription* raw = owned.get();
++    owned.reset();
++    if (destroy_bus) {
++      bus.reset();
++    } else {
++      raw->reset();
++    }
++    EXPECT(watch.expired());
++  }
++}
++
++void subscribe_during_destruction() {
++  auto bus = std::make_unique<bus::EventBus>();
++  bus::Subscription late;
++  bus::Subscription sub = bus->subscribe(1, 0, [t = on_destroy([&, raw = bus.get()] {
++                                           late = raw->subscribe(1, 0, [](const bus::Event&) {});
++                                         })](const bus::Event&) {});
++  bus.reset();
++  EXPECT(!late.active());
++}
++
++void exceptions() {
++  bus::EventBus bus;
++  int later = 0;
++  bool destroyed = false;
++  bus::Subscription a;
++  a = bus.subscribe(1, 1, [&, t = on_destroy([&] { destroyed = true; })](const bus::Event&) {
++    a.reset();
++    throw std::runtime_error("boom");
++  });
++  bus::Subscription b = bus.subscribe(1, 0, [&](const bus::Event&) { ++later; });
++  bool caught = false;
++  try {
++    bus.publish({1, 0});
++  } catch (const std::runtime_error&) {
++    caught = true;
++  }
++  EXPECT(caught && destroyed && later == 0);
++  bus.publish({1, 0});
++  EXPECT(later == 1);
++}
++
++}  // namespace
++
++int main() {
++  one_shot_resubscribes();
++  unsubscribe_others_and_self_while_nested();
++  destroy_bus_from_handler();
++  destructors_use_the_bus();
++  handler_owns_its_subscription();
++  subscribe_during_destruction();
++  exceptions();
++  return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
++}
+diff --git a/tests/test_bus_threads.cpp b/tests/test_bus_threads.cpp
+new file mode 100644
+index 0000000..9587cdb
+--- /dev/null
++++ b/tests/test_bus_threads.cpp
+@@ -0,0 +1,147 @@
++// The bus used from several threads.
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <future>
++#include <latch>
++#include <memory>
++#include <thread>
++#include <vector>
++
++#include "bus/event_bus.hpp"
++
++using namespace std::chrono_literals;
++
++namespace {
++
++int failures = 0;
++
++#define EXPECT(cond)                                                 \
++  do {                                                               \
++    if (!(cond)) {                                                   \
++      std::fprintf(stderr, "FAILED line %d: %s\n", __LINE__, #cond); \
++      ++failures;                                                    \
++    }                                                                \
++  } while (0)
++
++// reset() or ~EventBus() on an outside thread returns only after the running
++// handler has returned and been destroyed.
++void outside_thread_waits(bool destroy_bus) {
++  auto bus = std::make_unique<bus::EventBus>();
++  std::latch entered(1), release(1);
++  auto token = std::make_shared<int>(0);
++  bus::Subscription sub = bus->subscribe(1, 0, [&, token](const bus::Event&) {
++    entered.count_down();
++    release.wait();
++  });
++  std::thread publisher([&, raw = bus.get()] { raw->publish({1, 0}); });
++  entered.wait();
++  auto done = std::async(std::launch::async, [&] {
++    if (destroy_bus) {
++      bus.reset();
++    } else {
++      sub.reset();
++    }
++    EXPECT(token.use_count() == 1);
++  });
++  EXPECT(done.wait_for(50ms) == std::future_status::timeout);
++  release.count_down();
++  done.get();
++  publisher.join();
++}
++
++// A handler may reset a handler that is running elsewhere without waiting.
++void handler_thread_does_not_wait() {
++  bus::EventBus bus;
++  std::latch entered(1), release(1);
++  auto token = std::make_shared<int>(0);
++  bus::Subscription slow = bus.subscribe(1, 0, [&, token](const bus::Event&) {
++    entered.count_down();
++    release.wait();
++  });
++  bus::Subscription resetter = bus.subscribe(2, 0, [&](const bus::Event&) { slow.reset(); });
++  std::thread publisher([&] { bus.publish({1, 0}); });
++  entered.wait();
++  bus.publish({2, 0});
++  EXPECT(token.use_count() == 2);
++  release.count_down();
++  publisher.join();
++  EXPECT(token.use_count() == 1);
++}
++
++// A handler unsubscribes itself and keeps running. A later reset() of the same
++// Subscription on an outside thread still waits for it to be destroyed.
++void later_reset_still_waits(bool move_first) {
++  bus::EventBus bus;
++  std::latch entered(1), release(1);
++  auto token = std::make_shared<int>(0);
++  bus::Subscription sub;
++  sub = bus.subscribe(1, 0, [&, token](const bus::Event&) {
++    sub.reset();
++    EXPECT(!sub.active());
++    entered.count_down();
++    release.wait();
++  });
++  std::thread publisher([&] { bus.publish({1, 0}); });
++  entered.wait();
++  auto done = std::async(std::launch::async, [&] {
++    if (move_first) {
++      bus::Subscription moved = std::move(sub);
++      moved.reset();
++    } else {
++      sub.reset();
++    }
++    EXPECT(token.use_count() == 1);
++  });
++  EXPECT(done.wait_for(50ms) == std::future_status::timeout);
++  release.count_down();
++  done.get();
++  publisher.join();
++}
++
++void stress() {
++  for (int round = 0; round < 50; ++round) {
++    auto bus = std::make_unique<bus::EventBus>();
++    std::atomic<int> calls{0};
++    bus::Subscription keep = bus->subscribe(1, 0, [&](const bus::Event&) { ++calls; });
++    std::latch started(3);
++    std::vector<std::thread> threads;
++    for (int t = 0; t < 3; ++t) {
++      threads.emplace_back([&, t, raw = bus.get()] {
++        for (int i = 0; i < 100; ++i) {
++          auto alive = std::make_unique<std::atomic<int>>(0);
++          bus::Subscription s =
++              raw->subscribe(1, t, [p = alive.get()](const bus::Event&) { ++*p; });
++          raw->publish({1, i});
++          s.reset();
++          // `alive` is freed here; the sanitizers catch any later call.
++        }
++        started.count_down();
++      });
++    }
++    for (auto& thread : threads) thread.join();
++    // Destroy the bus from a handler while other handlers may be running.
++    std::latch ready(2);
++    bus::Subscription killer =
++        bus->subscribe(2, 0, [&](const bus::Event&) { bus.reset(); });
++    bus::Subscription busy = bus->subscribe(3, 0, [&](const bus::Event&) { ready.count_down(); });
++    std::thread publisher([&, raw = bus.get()] { raw->publish({3, 0}); });
++    ready.arrive_and_wait();
++    bus->publish({2, 0});
++    publisher.join();
++    EXPECT(!keep.active());
++  }
++}
++
++}  // namespace
++
++int main() {
++  outside_thread_waits(false);
++  outside_thread_waits(true);
++  handler_thread_does_not_wait();
++  later_reset_still_waits(false);
++  later_reset_still_waits(true);
++  stress();
++  return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
++}

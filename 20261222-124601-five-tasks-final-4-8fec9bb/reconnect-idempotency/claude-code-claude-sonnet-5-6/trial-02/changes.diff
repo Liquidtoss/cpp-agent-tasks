@@ -1,0 +1,993 @@
+ include/hostlink/command_client.hpp |  23 ++++-
+ include/hostlink/command_server.hpp |  46 ++++++++-
+ src/command_client.cpp              |  66 +++++++++++--
+ src/command_server.cpp              | 186 ++++++++++++++++++++++++++++++++++--
+ tests/fakes.hpp                     |  73 ++++++++++++++
+ tests/test_client.cpp               | 116 ++++++++++++++++++++++
+ tests/test_link_faults.cpp          | 177 ++++++++++++++++++++++++++++++++++
+ tests/test_server.cpp               | 159 ++++++++++++++++++++++++++++++
+ 8 files changed, 826 insertions(+), 20 deletions(-)
+
+diff --git a/include/hostlink/command_client.hpp b/include/hostlink/command_client.hpp
+index ee75d67..ea84c48 100644
+--- a/include/hostlink/command_client.hpp
++++ b/include/hostlink/command_client.hpp
+@@ -1,8 +1,11 @@
+ #pragma once
+ 
++#include <chrono>
+ #include <cstddef>
++#include <cstdint>
+ #include <functional>
+ #include <map>
++#include <optional>
+ #include <string>
+ 
+ #include "hostlink/messages.hpp"
+@@ -48,15 +51,33 @@ class CommandClient {
+   struct Pending {
+     std::string payload;
+     Callback callback;
++    // The machine's memory number when the command was first sent.
++    std::optional<std::uint64_t> sent_to;
+   };
+ 
++  static constexpr std::chrono::milliseconds kFirstWait{100};
++  static constexpr std::chrono::milliseconds kLongestWait{5000};
++
++  void on_welcome(std::uint64_t memory);
++  void finish(CommandId id, Outcome outcome);
++  // Finishes what the machine has forgotten, then sends what is due.
++  void flush();
++  CommandId acked() const;
++
+   SessionId session_;
+   HostPort& port_;
+   const Clock& clock_;
+   std::map<CommandId, Pending> pending_;
+   CommandId next_id_ = 1;
+   bool connected_ = false;
+-  bool reconnect_ = false;
++  // These describe the current connection.
++  bool welcomed_ = false;
++  std::uint64_t memory_ = 0;
++  CommandId last_sent_ = 0;
++
++  bool flushing_ = false;
++  std::optional<Clock::time_point> reconnect_at_;
++  std::chrono::milliseconds wait_ = kFirstWait;
+ };
+ 
+ }  // namespace hostlink
+diff --git a/include/hostlink/command_server.hpp b/include/hostlink/command_server.hpp
+index 5eb4734..a4e6f31 100644
+--- a/include/hostlink/command_server.hpp
++++ b/include/hostlink/command_server.hpp
+@@ -1,5 +1,13 @@
+ #pragma once
+ 
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <map>
++#include <optional>
++#include <set>
++#include <string>
++
+ #include "hostlink/messages.hpp"
+ #include "hostlink/ports.hpp"
+ 
+@@ -8,7 +16,14 @@ namespace hostlink {
+ // The machine's side of the link: runs commands and sends back their results.
+ class CommandServer {
+  public:
+-  CommandServer(MachinePort& port, Executor& executor, Journal& journal, const Clock& clock);
++  // Reads the journal and goes on where the last server stopped. Writes nothing.
++  // `window` is the most results kept for one session. A session with no
++  // connection and no running command is forgotten after `session_timeout`.
++  CommandServer(MachinePort& port, Executor& executor, Journal& journal, const Clock& clock, std::size_t window = 64,
++                std::chrono::milliseconds session_timeout = std::chrono::seconds(60));
++
++  // The number of remembered sessions.
++  std::size_t sessions() const { return sessions_.size(); }
+ 
+   // Called often by the event loop.
+   void tick();
+@@ -18,10 +33,39 @@ class CommandServer {
+   void on_disconnected(ConnectionId connection);
+ 
+  private:
++  struct Session {
++    std::uint64_t memory = 0;
++    bool safe = false;  // the record of `memory` is safe, so Welcome may be sent
++    std::optional<ConnectionId> connection;
++    ConnectionId newest = 0;  // the newest connection that has said Hello
++    Clock::time_point idle_since{};
++    CommandId acked = 0;    // the highest `acked` received
++    CommandId dropped = 0;  // the highest number dropped to stay within the window
++    // A command is in at most one of these.
++    std::set<CommandId> running;  // accepted; the result isn't safe yet
++    std::set<CommandId> lost;     // was running when the program stopped
++    std::map<CommandId, std::string> results;
++  };
++
++  void replay();
++  void on_hello(ConnectionId connection, SessionId id);
++  void on_command(ConnectionId connection, const Command& command);
++  void start_command(SessionId id, CommandId command, const std::string& payload);
++  void finish_command(SessionId id, CommandId command, std::string result);
++  void detach(ConnectionId connection);
++  static void apply_acked(Session& session, CommandId acked);
++  void keep_result(Session& session, CommandId command, std::string result) const;
++
+   MachinePort& port_;
+   Executor& executor_;
+   Journal& journal_;
+   const Clock& clock_;
++  const std::size_t window_;
++  const std::chrono::milliseconds session_timeout_;
++  std::map<SessionId, Session> sessions_;
++  std::map<ConnectionId, SessionId> connections_;  // each session's current connection
++  std::set<ConnectionId> superseded_;              // connections to ignore
++  std::uint64_t next_memory_ = 1;
+ };
+ 
+ }  // namespace hostlink
+diff --git a/src/command_client.cpp b/src/command_client.cpp
+index 7a8a400..713f1d7 100644
+--- a/src/command_client.cpp
++++ b/src/command_client.cpp
+@@ -1,5 +1,6 @@
+ #include "hostlink/command_client.hpp"
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ namespace hostlink {
+@@ -11,34 +12,81 @@ void CommandClient::start() { port_.connect(); }
+ 
+ CommandId CommandClient::submit(std::string payload, Callback callback) {
+   const CommandId id = next_id_++;
+-  pending_[id] = Pending{payload, std::move(callback)};
+-  if (connected_) port_.send(Command{id, 0, payload});
++  pending_.emplace(id, Pending{std::move(payload), std::move(callback), std::nullopt});
++  flush();
+   return id;
+ }
+ 
+ void CommandClient::tick() {
+-  if (reconnect_) {
+-    reconnect_ = false;
++  if (reconnect_at_ && clock_.now() >= *reconnect_at_) {
++    reconnect_at_.reset();  // first: connect() may call on_disconnected()
+     port_.connect();
+   }
+ }
+ 
+ void CommandClient::on_connected() {
+   connected_ = true;
++  welcomed_ = false;
++  last_sent_ = 0;
+   port_.send(Hello{session_});
+-  for (const auto& [id, command] : pending_) port_.send(Command{id, 0, command.payload});
+ }
+ 
+ void CommandClient::on_message(const ToHost& message) {
+-  if (const auto* result = std::get_if<Result>(&message)) {
+-    pending_[result->id].callback(Outcome{Outcome::Kind::kDone, result->payload});
+-    pending_.erase(result->id);
++  if (const auto* welcome = std::get_if<Welcome>(&message)) {
++    on_welcome(welcome->memory);
++  } else if (const auto* result = std::get_if<Result>(&message)) {
++    finish(result->id, Outcome{Outcome::Kind::kDone, result->payload});
++  } else if (const auto* refused = std::get_if<Refused>(&message)) {
++    finish(refused->id, Outcome{Outcome::Kind::kUnknown, {}});
+   }
+ }
+ 
+ void CommandClient::on_disconnected() {
+   connected_ = false;
+-  reconnect_ = true;
++  welcomed_ = false;
++  reconnect_at_ = clock_.now() + wait_;
++  wait_ = std::min(wait_ * 2, kLongestWait);
+ }
+ 
++void CommandClient::on_welcome(std::uint64_t memory) {
++  if (!connected_ || welcomed_) return;
++  welcomed_ = true;
++  memory_ = memory;
++  wait_ = kFirstWait;
++  flush();
++}
++
++void CommandClient::finish(CommandId id, Outcome outcome) {
++  const auto it = pending_.find(id);
++  if (it == pending_.end()) return;
++  const Callback callback = std::move(it->second.callback);
++  pending_.erase(it);
++  callback(outcome);
++}
++
++void CommandClient::flush() {
++  // A call from inside the loop (a callback that submits, say) leaves the work
++  // to the loop, which keeps the order.
++  if (flushing_) return;
++  flushing_ = true;
++  while (welcomed_ && !pending_.empty()) {
++    // Commands sent to an earlier memory have the lowest numbers, because
++    // nothing is sent before they are finished.
++    const auto& [oldest, command] = *pending_.begin();
++    if (command.sent_to && *command.sent_to != memory_) {
++      finish(oldest, Outcome{Outcome::Kind::kUnknown, {}});
++      continue;
++    }
++    const auto next = pending_.upper_bound(last_sent_);
++    if (next == pending_.end()) break;
++    last_sent_ = next->first;
++    next->second.sent_to = memory_;
++    // A copy: send() may finish the command before it returns.
++    port_.send(Command{next->first, acked(), next->second.payload});
++  }
++  flushing_ = false;
++}
++
++CommandId CommandClient::acked() const { return pending_.empty() ? next_id_ - 1 : pending_.begin()->first - 1; }
++
+ }  // namespace hostlink
+diff --git a/src/command_server.cpp b/src/command_server.cpp
+index c5fd55d..cc9b7ac 100644
+--- a/src/command_server.cpp
++++ b/src/command_server.cpp
+@@ -1,25 +1,193 @@
+ #include "hostlink/command_server.hpp"
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ namespace hostlink {
++namespace {
+ 
+-CommandServer::CommandServer(MachinePort& port, Executor& executor, Journal& journal, const Clock& clock)
+-    : port_(port), executor_(executor), journal_(journal), clock_(clock) {}
++// A journal record is a type byte, the session, a number and, depending on the
++// type, more bytes. Numbers are 8 bytes, least significant first.
++constexpr char kSession = 'S';  // number: memory
++constexpr char kStarted = 'C';  // number: command; then 8 bytes: acked
++constexpr char kResult = 'R';   // number: command; then the result
+ 
+-void CommandServer::tick() {}
++constexpr std::size_t kHeaderSize = 17;
++
++void put(std::string& record, std::uint64_t value) {
++  for (int i = 0; i < 8; ++i) record.push_back(static_cast<char>((value >> (8 * i)) & 0xff));
++}
++
++std::uint64_t get(const std::string& record, std::size_t at) {
++  std::uint64_t value = 0;
++  for (int i = 0; i < 8; ++i) value |= std::uint64_t{static_cast<unsigned char>(record[at + i])} << (8 * i);
++  return value;
++}
++
++std::string make_record(char type, SessionId session, std::uint64_t number) {
++  std::string record(1, type);
++  put(record, session);
++  put(record, number);
++  return record;
++}
++
++}  // namespace
++
++CommandServer::CommandServer(MachinePort& port, Executor& executor, Journal& journal, const Clock& clock,
++                             std::size_t window, std::chrono::milliseconds session_timeout)
++    : port_(port), executor_(executor), journal_(journal), clock_(clock), window_(window),
++      session_timeout_(session_timeout) {
++  replay();
++}
++
++void CommandServer::replay() {
++  for (const std::string& record : journal_.read()) {
++    if (record.size() < kHeaderSize) continue;
++    const SessionId id = get(record, 1);
++    const std::uint64_t number = get(record, 9);
++    if (record[0] == kSession) {
++      // A later record for the same session means it was forgotten in between.
++      Session& session = sessions_[id] = Session{};
++      session.memory = number;
++      session.safe = true;
++      session.idle_since = clock_.now();
++      next_memory_ = std::max(next_memory_, number + 1);
++      continue;
++    }
++    const auto it = sessions_.find(id);
++    if (it == sessions_.end()) continue;
++    Session& session = it->second;
++    if (record[0] == kStarted && record.size() >= kHeaderSize + 8) {
++      apply_acked(session, get(record, kHeaderSize));
++      session.lost.insert(number);  // until its result turns up
++    } else if (record[0] == kResult) {
++      session.lost.erase(number);
++      keep_result(session, number, record.substr(kHeaderSize));
++    }
++  }
++}
++
++void CommandServer::tick() {
++  const Clock::time_point now = clock_.now();
++  std::erase_if(sessions_, [&](const auto& entry) {
++    const Session& session = entry.second;
++    return !session.connection && session.running.empty() && now - session.idle_since > session_timeout_;
++  });
++}
+ 
+ void CommandServer::on_message(ConnectionId connection, const ToMachine& message) {
+-  if (std::holds_alternative<Hello>(message)) {
+-    port_.send(connection, Welcome{1});
++  if (superseded_.contains(connection)) return;
++  if (const auto* hello = std::get_if<Hello>(&message)) {
++    on_hello(connection, hello->session);
++  } else {
++    on_command(connection, std::get<Command>(message));
++  }
++}
++
++void CommandServer::on_disconnected(ConnectionId connection) {
++  superseded_.erase(connection);
++  detach(connection);
++}
++
++void CommandServer::detach(ConnectionId connection) {
++  const auto it = connections_.find(connection);
++  if (it == connections_.end()) return;
++  Session& session = sessions_.at(it->second);
++  session.connection.reset();
++  session.idle_since = clock_.now();
++  connections_.erase(it);
++}
++
++void CommandServer::on_hello(ConnectionId connection, SessionId id) {
++  const auto found = sessions_.find(id);
++  if (found != sessions_.end() && connection < found->second.newest) {
++    // A late Hello from a connection that a newer one has already replaced.
++    detach(connection);
++    superseded_.insert(connection);
+     return;
+   }
+-  const Command& command = std::get<Command>(message);
+-  executor_.run(command.payload, [this, connection, id = command.id](std::string result) {
+-    port_.send(connection, Result{id, std::move(result)});
++  detach(connection);
++
++  const auto [it, added] = sessions_.try_emplace(id);
++  Session& session = it->second;
++  if (session.connection) {
++    superseded_.insert(*session.connection);
++    connections_.erase(*session.connection);
++  }
++  session.connection = connection;
++  session.newest = connection;
++  connections_[connection] = id;
++
++  if (added) {
++    const std::uint64_t memory = next_memory_++;
++    session.memory = memory;
++    journal_.append(make_record(kSession, id, memory), [this, id, memory] {
++      const auto now_known = sessions_.find(id);
++      if (now_known == sessions_.end() || now_known->second.memory != memory) return;
++      now_known->second.safe = true;
++      if (now_known->second.connection) port_.send(*now_known->second.connection, Welcome{memory});
++    });
++  } else if (session.safe) {
++    port_.send(connection, Welcome{session.memory});
++  }
++}
++
++void CommandServer::on_command(ConnectionId connection, const Command& command) {
++  const auto bound = connections_.find(connection);
++  if (bound == connections_.end()) return;
++  const SessionId id = bound->second;
++  Session& session = sessions_.at(id);
++  apply_acked(session, command.acked);
++
++  if (session.running.contains(command.id)) return;  // answered when it finishes
++  if (const auto done = session.results.find(command.id); done != session.results.end()) {
++    port_.send(connection, Result{command.id, done->second});
++    return;
++  }
++  if (session.lost.contains(command.id) || command.id <= std::max(session.acked, session.dropped)) {
++    port_.send(connection, Refused{command.id});
++    return;
++  }
++
++  session.running.insert(command.id);
++  std::string record = make_record(kStarted, id, command.id);
++  put(record, session.acked);
++  journal_.append(std::move(record), [this, id, number = command.id, payload = command.payload] {
++    start_command(id, number, payload);
++  });
++}
++
++// The record that the command starts is safe, so it may run.
++void CommandServer::start_command(SessionId id, CommandId command, const std::string& payload) {
++  executor_.run(payload, [this, id, command](std::string result) { finish_command(id, command, std::move(result)); });
++}
++
++void CommandServer::finish_command(SessionId id, CommandId command, std::string result) {
++  std::string record = make_record(kResult, id, command);
++  record += result;
++  journal_.append(std::move(record), [this, id, command, result = std::move(result)] {
++    // A session with a running command is never forgotten.
++    Session& session = sessions_.at(id);
++    session.running.erase(command);
++    session.idle_since = clock_.now();
++    keep_result(session, command, result);
++    if (session.connection) port_.send(*session.connection, Result{command, result});
+   });
+ }
+ 
+-void CommandServer::on_disconnected(ConnectionId) {}
++void CommandServer::apply_acked(Session& session, CommandId acked) {
++  session.acked = std::max(session.acked, acked);
++  session.results.erase(session.results.begin(), session.results.upper_bound(session.acked));
++  session.lost.erase(session.lost.begin(), session.lost.upper_bound(session.acked));
++}
++
++void CommandServer::keep_result(Session& session, CommandId command, std::string result) const {
++  if (command <= session.acked) return;
++  session.results[command] = std::move(result);
++  while (session.results.size() > window_) {
++    session.dropped = std::max(session.dropped, session.results.begin()->first);
++    session.results.erase(session.results.begin());
++  }
++}
+ 
+ }  // namespace hostlink
+diff --git a/tests/fakes.hpp b/tests/fakes.hpp
+new file mode 100644
+index 0000000..653d037
+--- /dev/null
++++ b/tests/fakes.hpp
+@@ -0,0 +1,73 @@
++// Fakes shared by the tests.
++#pragma once
++
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <deque>
++#include <functional>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "hostlink/command_client.hpp"
++#include "hostlink/command_server.hpp"
++
++#define CHECK(condition)                                                            \
++  do {                                                                              \
++    if (!(condition)) {                                                             \
++      std::fprintf(stderr, "%s:%d: FAILED: %s\n", __FILE__, __LINE__, #condition); \
++      std::exit(EXIT_FAILURE);                                                      \
++    }                                                                               \
++  } while (false)
++
++namespace fakes {
++
++struct Clock final : hostlink::Clock {
++  time_point now() const override { return time; }
++  void advance(std::chrono::milliseconds by) { time += by; }
++  time_point time{std::chrono::hours(1)};
++};
++
++// Commands finish when the test says so.
++struct Executor final : hostlink::Executor {
++  void run(const std::string& payload, std::function<void(std::string)> done) override {
++    runs.push_back(payload);
++    waiting.push_back([payload, done = std::move(done)] { done("did " + payload); });
++  }
++  void finish(std::size_t at = 0) {
++    auto next = std::move(waiting.at(at));
++    waiting.erase(waiting.begin() + static_cast<std::ptrdiff_t>(at));
++    next();
++  }
++  std::vector<std::string> runs;
++  std::deque<std::function<void()>> waiting;
++};
++
++// Records become safe when the test says so, unless `automatic` is set.
++struct Journal final : hostlink::Journal {
++  std::vector<std::string> read() override { return records; }
++  void append(std::string record, std::function<void()> on_safe) override {
++    records.push_back(std::move(record));
++    unsafe.push_back(std::move(on_safe));
++    if (automatic) flush();
++  }
++  void step() {
++    auto next = std::move(unsafe.front());
++    unsafe.pop_front();
++    next();
++  }
++  void flush() {
++    while (!unsafe.empty()) step();
++  }
++  // The program stops: of the records that aren't safe, only `kept` survive.
++  void stop(std::size_t kept = 0) {
++    records.resize(records.size() - unsafe.size() + kept);
++    unsafe.clear();
++  }
++  bool automatic = true;
++  std::vector<std::string> records;
++  std::deque<std::function<void()>> unsafe;
++};
++
++}  // namespace fakes
+diff --git a/tests/test_client.cpp b/tests/test_client.cpp
+new file mode 100644
+index 0000000..08d2b54
+--- /dev/null
++++ b/tests/test_client.cpp
+@@ -0,0 +1,116 @@
++// CommandClient, one requirement at a time.
++#include "fakes.hpp"
++
++using namespace hostlink;
++using namespace std::chrono_literals;
++
++namespace {
++
++struct Port final : HostPort {
++  void connect() override { ++connects; }
++  void send(const ToMachine& message) override {
++    if (const auto* c = std::get_if<Command>(&message)) {
++      sent.push_back(std::to_string(c->id) + "/" + std::to_string(c->acked));
++      if (on_command) on_command(c->id);
++    } else {
++      sent.push_back("hello");
++    }
++  }
++  std::vector<std::string> take() { return std::exchange(sent, {}); }
++  int connects = 0;
++  std::vector<std::string> sent;
++  std::function<void(CommandId)> on_command;
++};
++
++using Sent = std::vector<std::string>;
++
++void handshake_resend_and_forgotten() {
++  fakes::Clock clock;
++  Port port;
++  CommandClient client(7, port, clock);
++  std::vector<std::string> ended;
++  const auto record = [&](std::string name) {
++    return [&ended, name](const Outcome& o) {
++      ended.push_back(name + (o.kind == Outcome::Kind::kDone ? " done" : " unknown"));
++    };
++  };
++  client.submit("a", record("a"));
++  client.on_connected();
++  CHECK((port.take() == Sent{"hello"}));
++  client.on_message(Welcome{1});
++  client.submit("b", record("b"));
++  CHECK((port.take() == Sent{"1/0", "2/0"}));
++  client.on_disconnected();
++  client.on_connected();
++  client.on_message(Welcome{1});
++  CHECK((port.take() == Sent{"hello", "1/0", "2/0"}) && ended.empty());
++  client.on_disconnected();
++  client.submit("c", record("c"));
++  client.on_connected();
++  port.take();
++  client.on_message(Welcome{2});
++  CHECK((ended == Sent{"a unknown", "b unknown"}));
++  CHECK((port.take() == Sent{"3/2"}) && client.pending() == 1);
++  client.on_message(Result{3, "r"});
++  client.on_message(Result{3, "r"});
++  client.on_message(Refused{3});
++  CHECK(ended.size() == 3 && ended.back() == "c done" && client.pending() == 0);
++}
++
++void callbacks_that_submit_keep_the_order() {
++  fakes::Clock clock;
++  Port port;
++  CommandClient client(7, port, clock);
++  client.on_connected();
++  client.on_message(Welcome{1});
++  client.submit("a", [&](const Outcome&) { client.submit("c", [](const Outcome&) {}); });
++  client.submit("b", [](const Outcome&) {});
++  client.on_disconnected();
++  client.on_connected();
++  port.take();
++  client.on_message(Welcome{2});  // a and b finish before c goes out
++  CHECK((port.take() == Sent{"3/2"}));
++  // A result that arrives inside send().
++  port.on_command = [&](CommandId id) { client.on_message(Result{id, ""}); };
++  client.submit("d", [&](const Outcome&) { client.submit("e", [](const Outcome&) {}); });
++  CHECK((port.take() == Sent{"4/2", "5/2"}));
++}
++
++void reconnect_waits() {
++  fakes::Clock clock;
++  Port port;
++  CommandClient client(7, port, clock);
++  client.start();
++  int connects = 1;
++  for (const auto wait : {100ms, 200ms, 400ms, 800ms, 1600ms, 3200ms, 5000ms, 5000ms}) {
++    client.on_disconnected();
++    clock.advance(wait - 1ms);
++    client.tick();
++    CHECK(port.connects == connects);
++    clock.advance(1ms);
++    client.tick();
++    client.tick();
++    CHECK(port.connects == ++connects);
++  }
++  client.on_connected();  // being connected is not enough to start over
++  client.on_disconnected();
++  clock.advance(4999ms);
++  client.tick();
++  CHECK(port.connects == connects);
++  clock.advance(1ms);
++  client.tick();
++  client.on_connected();
++  client.on_message(Welcome{1});
++  client.on_disconnected();
++  clock.advance(100ms);
++  client.tick();
++  CHECK(port.connects == connects + 2);
++}
++
++}  // namespace
++
++int main() {
++  handshake_resend_and_forgotten();
++  callbacks_that_submit_keep_the_order();
++  reconnect_waits();
++}
+diff --git a/tests/test_link_faults.cpp b/tests/test_link_faults.cpp
+new file mode 100644
+index 0000000..9d72109
+--- /dev/null
++++ b/tests/test_link_faults.cpp
+@@ -0,0 +1,177 @@
++// Both sides over a network that breaks, with a slow journal and restarts, in
++// many random orders.
++#include <map>
++#include <memory>
++#include <random>
++#include <set>
++
++#include "fakes.hpp"
++
++using namespace hostlink;
++using namespace std::chrono_literals;
++
++namespace {
++
++struct Connection {
++  std::deque<ToMachine> up;
++  std::deque<ToHost> down;
++  bool host_open = true;
++  bool machine_open = true;
++  CommandId last_sent = 0;
++};
++
++struct World final : HostPort, MachinePort {
++  explicit World(unsigned seed) : random(seed), window(1 + seed % 5) {
++    journal.automatic = false;
++    start_server();
++  }
++  bool chance(int percent) { return static_cast<int>(random() % 100) < percent; }
++  void start_server() {
++    server = std::make_unique<CommandServer>(*this, executor, journal, clock, window, 1h);
++  }
++
++  void connect() override { connecting = true; }
++  void send(const ToMachine& message) override {
++    Connection& c = connections.at(current);
++    CHECK(c.host_open);
++    if (const auto* command = std::get_if<Command>(&message)) {
++      CHECK(command->id > c.last_sent);
++      c.last_sent = command->id;
++    }
++    c.up.push_back(message);
++    if (faults && chance(3)) break_connection();
++  }
++  void send(ConnectionId id, const ToHost& message) override {
++    Connection& c = connections.at(id);
++    CHECK(c.machine_open);  // never after on_disconnected(), nor after a restart
++    if (c.host_open) c.down.push_back(message);
++    if (faults && chance(3)) {
++      if (c.host_open) break_connection();
++      c.machine_open = false;
++      server->on_disconnected(id);
++    }
++  }
++  // The host notices at once, the machine later.
++  void break_connection() {
++    Connection& c = connections.at(current);
++    c.host_open = false;
++    c.up.resize(random() % (c.up.size() + 1));
++    c.down.clear();
++    client.on_disconnected();
++  }
++
++  void restart() {
++    journal.stop(random() % (journal.unsafe.size() + 1));
++    executor.waiting.clear();
++    if (!connections.empty() && connections.at(current).host_open) break_connection();
++    for (auto& [id, c] : connections) c.machine_open = false;
++    start_server();
++  }
++
++  // Every connection is gone for so long that the machine forgets the session.
++  void long_outage() {
++    if (!connections.empty() && connections.at(current).host_open) break_connection();
++    for (auto& [id, c] : connections) {
++      if (!c.machine_open) continue;
++      c.machine_open = false;
++      server->on_disconnected(id);
++    }
++    journal.flush();
++    while (!executor.waiting.empty()) {
++      executor.finish();
++      journal.flush();
++    }
++    clock.advance(2h);
++    server->tick();
++    CHECK(server->sessions() == 0);
++  }
++
++  void submit() {
++    const std::string payload = std::to_string(++submitted);
++    client.submit(payload, [this, payload](const Outcome& outcome) {
++      CHECK(finished.insert(payload).second);
++      if (outcome.kind == Outcome::Kind::kDone) CHECK(outcome.result == "did " + payload);
++    });
++  }
++
++  void step() {
++    const unsigned choice = random() % 100;
++    if (choice < 10) {
++      if (submitted < 30) submit();
++    } else if (choice < 55) {
++      deliver();
++    } else if (choice < 67) {
++      if (!journal.unsafe.empty()) journal.step();
++    } else if (choice < 77) {
++      if (!executor.waiting.empty()) executor.finish(random() % executor.waiting.size());
++    } else if (choice < 90) {
++      clock.advance(std::chrono::milliseconds(random() % 500));
++      client.tick();
++      server->tick();
++      if (connecting) {
++        connecting = false;
++        ++current;
++        connections[current];
++        client.on_connected();
++      }
++    } else if (faults && choice < 95) {
++      if (!connections.empty() && connections.at(current).host_open) break_connection();
++    } else if (faults && choice < 97) {
++      restart();
++    } else if (faults && choice < 98) {
++      long_outage();
++    }
++  }
++
++  // Delivers one message, or tells the machine that an old connection is gone.
++  void deliver() {
++    if (connections.empty()) return;
++    auto it = connections.begin();
++    std::advance(it, random() % connections.size());
++    const ConnectionId id = it->first;
++    Connection& c = it->second;
++    if (!c.down.empty() && c.host_open && chance(50)) {
++      const ToHost message = c.down.front();
++      c.down.pop_front();
++      client.on_message(message);
++    } else if (!c.up.empty() && c.machine_open) {
++      const ToMachine message = c.up.front();
++      c.up.pop_front();
++      server->on_message(id, message);
++    } else if (c.machine_open && !c.host_open) {
++      c.machine_open = false;
++      server->on_disconnected(id);
++    }
++  }
++
++  void run() {
++    client.start();
++    for (int i = 0; i < 3000; ++i) step();
++    faults = false;
++    for (int i = 0; i < 20000; ++i) step();
++    CHECK(client.pending() == 0);
++    CHECK(finished.size() == static_cast<std::size_t>(submitted));
++    std::set<std::string> ran(executor.runs.begin(), executor.runs.end());
++    CHECK(ran.size() == executor.runs.size());  // nothing ran twice
++  }
++
++  std::mt19937 random;
++  const std::size_t window;
++  fakes::Clock clock;
++  fakes::Executor executor;
++  fakes::Journal journal;
++  CommandClient client{7, *this, clock};
++  std::unique_ptr<CommandServer> server;
++  std::map<ConnectionId, Connection> connections;
++  ConnectionId current = 0;
++  bool connecting = false;
++  bool faults = true;
++  int submitted = 0;
++  std::set<std::string> finished;
++};
++
++}  // namespace
++
++int main() {
++  for (unsigned seed = 0; seed < 500; ++seed) World(seed).run();
++}
+diff --git a/tests/test_server.cpp b/tests/test_server.cpp
+new file mode 100644
+index 0000000..6afaaa2
+--- /dev/null
++++ b/tests/test_server.cpp
+@@ -0,0 +1,159 @@
++// CommandServer, one requirement at a time.
++#include <memory>
++
++#include "fakes.hpp"
++
++using namespace hostlink;
++using namespace std::chrono_literals;
++
++namespace {
++
++struct Port final : MachinePort {
++  void send(ConnectionId connection, const ToHost& message) override {
++    std::string text = std::to_string(connection) + ":";
++    if (const auto* w = std::get_if<Welcome>(&message)) text += "welcome " + std::to_string(w->memory);
++    if (const auto* r = std::get_if<Result>(&message)) text += "result " + std::to_string(r->id) + " " + r->payload;
++    if (const auto* r = std::get_if<Refused>(&message)) text += "refused " + std::to_string(r->id);
++    sent.push_back(text);
++  }
++  std::vector<std::string> sent;
++};
++
++struct Rig {
++  explicit Rig(std::size_t window = 64) : window(window) { restart(); }
++  void restart(std::size_t kept = 0) {
++    journal.stop(kept);
++    executor.waiting.clear();
++    server = std::make_unique<CommandServer>(port, executor, journal, clock, window, 1000ms);
++    port.sent.clear();
++  }
++  void hello(ConnectionId c, SessionId s = 7) { server->on_message(c, Hello{s}); }
++  void command(ConnectionId c, CommandId id, CommandId acked = 0) {
++    server->on_message(c, Command{id, acked, std::to_string(id)});
++  }
++  // What was sent since the last call.
++  std::vector<std::string> sent() { return std::exchange(port.sent, {}); }
++
++  std::size_t window;
++  fakes::Clock clock;
++  fakes::Executor executor;
++  fakes::Journal journal;
++  Port port;
++  std::unique_ptr<CommandServer> server;
++};
++
++using Sent = std::vector<std::string>;
++
++void sessions_and_connections() {
++  Rig rig;
++  rig.command(1, 1);  // no Hello yet
++  CHECK(rig.executor.runs.empty() && rig.sent().empty());
++  rig.hello(2);
++  rig.hello(3, 8);
++  CHECK((rig.sent() == Sent{"2:welcome 1", "3:welcome 2"}));
++  rig.command(2, 1);
++  rig.hello(4);
++  CHECK((rig.sent() == Sent{"4:welcome 1"}));
++  rig.command(2, 2);  // the older connection has no effect any more
++  rig.hello(2);
++  CHECK(rig.executor.runs.size() == 1 && rig.sent().empty());
++  rig.executor.finish();
++  CHECK((rig.sent() == Sent{"4:result 1 did 1"}));
++}
++
++void a_late_first_hello_loses() {
++  Rig rig;
++  rig.hello(5);
++  rig.hello(4);
++  rig.command(4, 1);
++  CHECK((rig.sent() == Sent{"5:welcome 1"}) && rig.executor.runs.empty());
++}
++
++void nothing_before_the_record_is_safe() {
++  Rig rig;
++  rig.journal.automatic = false;
++  rig.hello(1);
++  CHECK(rig.sent().empty());
++  rig.journal.step();
++  CHECK((rig.sent() == Sent{"1:welcome 1"}));
++  rig.command(1, 1);
++  rig.command(1, 1);
++  CHECK(rig.executor.runs.empty() && rig.journal.records.size() == 2);
++  rig.journal.step();
++  CHECK(rig.executor.runs.size() == 1);
++  rig.executor.finish();
++  rig.command(1, 1);
++  CHECK(rig.sent().empty());
++  rig.journal.step();
++  CHECK((rig.sent() == Sent{"1:result 1 did 1"}));
++}
++
++void acked_and_window() {
++  Rig rig(2);
++  rig.hello(1);
++  for (CommandId id = 2; id <= 4; ++id) rig.command(1, id);
++  while (!rig.executor.waiting.empty()) rig.executor.finish();
++  rig.sent();
++  rig.command(1, 2);  // dropped to stay within the window
++  rig.command(1, 1);  // unknown, and below a dropped one
++  rig.command(1, 3);
++  CHECK((rig.sent() == Sent{"1:refused 2", "1:refused 1", "1:result 3 did 3"}));
++  rig.command(1, 4, 3);
++  rig.command(1, 3);
++  CHECK((rig.sent() == Sent{"1:result 4 did 4", "1:refused 3"}));
++  CHECK(rig.executor.runs.size() == 3);
++}
++
++void restarting() {
++  Rig rig(2);
++  rig.hello(1);
++  rig.command(1, 1);
++  rig.executor.finish();
++  rig.command(1, 2);  // running when the program stops
++  const std::size_t records = rig.journal.records.size();
++  rig.restart();
++  CHECK(rig.server->sessions() == 1 && rig.journal.records.size() == records);
++  rig.hello(1);  // numbers may start again after a restart
++  rig.command(1, 1);
++  rig.command(1, 2);
++  CHECK((rig.sent() == Sent{"1:welcome 1", "1:result 1 did 1", "1:refused 2"}));
++  CHECK(rig.executor.runs.size() == 2 && rig.journal.records.size() == records);
++  rig.hello(2, 8);
++  CHECK((rig.sent() == Sent{"2:welcome 2"}));
++}
++
++void forgetting() {
++  Rig rig;
++  rig.hello(1);
++  rig.command(1, 1);
++  rig.server->on_disconnected(1);
++  rig.clock.advance(5000ms);
++  rig.server->tick();
++  CHECK(rig.server->sessions() == 1);  // a command is running
++  rig.executor.finish();
++  rig.clock.advance(1000ms);
++  rig.server->tick();
++  CHECK(rig.server->sessions() == 1);  // not more than the timeout yet
++  rig.clock.advance(1ms);
++  rig.server->tick();
++  CHECK(rig.server->sessions() == 0);
++  rig.sent();
++  rig.hello(2);
++  CHECK((rig.sent() == Sent{"2:welcome 2"}));
++  rig.command(2, 1);
++  CHECK(rig.executor.runs.size() == 2);
++  rig.restart();
++  rig.hello(1);
++  CHECK((rig.sent() == Sent{"1:welcome 2"}));
++}
++
++}  // namespace
++
++int main() {
++  sessions_and_connections();
++  a_late_first_hello_loses();
++  nothing_before_the_record_is_safe();
++  acked_and_window();
++  restarting();
++  forgetting();
++}
