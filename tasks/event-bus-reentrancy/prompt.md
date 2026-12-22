@@ -11,19 +11,16 @@ The code is in this repository: `EventBus` and `Subscription` in `include/bus/ev
 
 ## Required behavior
 
-Handlers must be able to use the bus freely. While it runs, a handler may subscribe new handlers, reset any subscription (including its own), and publish on any topic, including its own, to any depth. Any thread may do all of this at the same time. In detail:
+Any thread may use the bus at any time, and so may the code that the bus itself runs: handlers, and the destructors of what they captured. They may subscribe, reset any subscription, publish on any topic and destroy the bus. The bus guarantees:
 
-1. **Order.** Each publish calls handlers from the highest priority to the lowest, and in subscription order within one priority. This also holds when handlers are added or removed while it runs.
-2. **Unsubscribing takes effect at once.** After `reset()` returns, or the `Subscription` is destroyed, no publish calls that handler again, including publishes already in progress on any thread.
-3. **New handlers start with the next publish.** A handler added while publishes are in progress isn't called by any of those publishes, on any thread. It is called by every publish that starts after `subscribe()` returned, including a nested publish that starts while the older ones are still running.
-4. **Captured state is released promptly.** When a handler is unsubscribed, the bus destroys it (and so everything it captured) before `reset()` returns. If the handler is running at that moment, on any thread, it stays valid until its last running call returns. The thread that made that call then destroys it at once, before it calls any other handler. Handlers may own `Subscription` objects, so destroying a handler can itself call back into the bus.
-5. **Waiting.** If the handler is running on another thread, `reset()` returns only after its last running call has returned and the handler has been destroyed. After that, the caller can safely delete anything the handler used. There is one exception: on a thread that is running a handler of the same bus at that moment, `reset()` never waits, because two handlers that reset each other would wait forever. Running a handler of a different bus is no exception.
-6. **Threads don't block each other.** Publishes on different threads run at the same time, even when they call the same handler. While a handler runs or is being destroyed, and while a `reset()` waits, other threads can use the bus without waiting for that.
-7. **The bus can be destroyed by a handler.** Every publish in progress on that bus then returns normally to its caller once the handler it is running returns, and calls no more handlers. The running handlers stay valid until they return. All other handlers are destroyed before the `EventBus` destructor returns. When the bus is destroyed by a thread that isn't running one of its handlers, the destructor also waits, as `reset()` does, until the handlers running on other threads have returned and are destroyed.
-8. **A `Subscription` may outlive its bus.** Its `active()` is then `false`, and `reset()` and its destructor do nothing.
-9. **Exceptions.** An exception from a handler leaves `publish()` unchanged, and that publish calls no more handlers. The bus keeps working by all of these rules afterwards.
+1. **Order.** Each publish calls handlers from the highest priority to the lowest, and in subscription order within one priority.
+2. **Unsubscribing.** When `reset()` or the destructor of a `Subscription` returns, no publish calls that handler again, the handler and everything it captured have been destroyed, and the caller can delete anything the handler used. Only on a thread that is running a handler of this bus at that moment, `reset()` never waits for other threads. If the handler is still running then, it stays valid until its last running call returns, and the thread that made that call destroys it before it calls any other handler.
+3. **Subscribing.** A new handler is called by every publish that starts after `subscribe()` returned, and by none that started before.
+4. **Waiting.** Nothing in the bus waits for a handler or a destructor of a captured object on another thread, except a `reset()` or a bus destructor that has to, by rule 2.
+5. **Destroying the bus** unsubscribes all of its handlers, by rule 2. A publish in progress calls no more handlers and returns normally to its caller. A `Subscription` may outlive its bus: `active()` is then `false`, and `reset()` does nothing.
+6. **Exceptions.** An exception from a handler leaves `publish()` unchanged, and that publish calls no more handlers. All of these rules still hold afterwards.
 
-`subscriber_count()` counts the handlers that are subscribed at that moment, so it never includes one that was unsubscribed.
+`subscriber_count()` counts the handlers that are subscribed at that moment.
 
 Keep the public interface of `EventBus` and `Subscription` source-compatible: the names, parameters and return types above stay as they are, and you may change anything private. Don't edit any file that `CONTRIBUTING.md` lists as owned by another team.
 

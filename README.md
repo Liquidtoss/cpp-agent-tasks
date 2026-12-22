@@ -39,7 +39,7 @@ CI runs this on every push, on the runner and inside each task's Docker image.
 | [`event-bus-reentrancy`](tasks/event-bus-reentrancy) | Make an event bus safe when handlers unsubscribe, subscribe, publish or destroy the bus while several threads publish, with a `reset()` that waits for other threads but never deadlocks, and no heap allocation per publish | 36 | 16 |
 | [`reconnect-idempotency`](tasks/reconnect-idempotency) | Make both ends of a command link safe across broken connections and restarts of the machine, with a journal that is written in the background, so that no command runs twice and every command ends exactly once | 36 | 29 |
 | [`crash-safe-config`](tasks/crash-safe-config) | Migrate a configuration to two files that must always change together, with backup and rollback, so that a power failure or disk error at any step never loses or mixes settings | 25 | 19 |
-| [`paged-kv-cache`](tasks/paged-kv-cache) | Share the blocks of an LLM KV cache between sequences: copy on write, a prefix cache that survives hash collisions, exact eviction, calls that succeed or change nothing, and device copies that finish later | 32 | 22 |
+| [`paged-kv-cache`](tasks/paged-kv-cache) | Share the blocks of an LLM KV cache between sequences: copy on write, a prefix cache that survives hash collisions, exact eviction, calls that succeed or change nothing, and device copies that finish later | 32 | 23 |
 
 ## Running
 

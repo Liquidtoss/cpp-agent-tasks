@@ -179,12 +179,16 @@ void KvCache::cache_last_block(Sequence& s) {
   if (const auto same = find_cached(hash, s.tokens)) {
     // An own block that a copy still needs wouldn't become free, and the call
     // would then need a block more than it was checked for.
-    if (!b.copies.empty()) return;
+    if (!b.copies.empty()) {
+      b.kept_out = true;
+      return;
+    }
     use(*same);
     s.blocks.back() = *same;
     let_go(own);
     return;
   }
+  if (b.kept_out) return;
   b.cached = true;
   b.prefix = s.tokens;
   cache_.emplace(hash, own);

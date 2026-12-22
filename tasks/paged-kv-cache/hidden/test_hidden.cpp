@@ -649,6 +649,21 @@ void copied_block_does_not_switch() {
   r.cache.release(x);
   r.counts(2, 0, "x's own block is free after x is gone");
 
+  // It stays out of the cache when it is filled again, but can switch then.
+  Rig s(6, 4);
+  s.done(seq(10, 4), "idle");
+  const auto e = s.start(p, "e");
+  const SeqId y = *s.cache.fork(e.seq);
+  s.append_slowly(y, {12, 13}, "y");
+  s.finish_copies();
+  const BlockId own = s.cache.blocks(y)[0];
+  s.cache.truncate(y, 2);
+  s.append(y, {90, 91}, "y");
+  require(s.cache.blocks(y)[0] == own && !s.cache.is_cached(own), "a block that stayed out of the cache entered it when it was filled again");
+  s.cache.truncate(y, 2);
+  s.append(y, {12, 13}, "y");
+  require(s.cache.blocks(y)[0] != own && s.cache.is_cached(s.cache.blocks(y)[0]), "y filled its block again, without unfinished copies, and must switch to the cached one");
+
   // The own block stays in use, so the call needs exactly the blocks it counted.
   Rig t(4, 2);
   t.done({1, 2}, "idle");
@@ -828,8 +843,9 @@ void random_operations(std::uint64_t buckets, unsigned salt) {
         for (std::size_t i = 0; (i + 1) * per_block <= tokens.size(); ++i) {
           const Tokens prefix(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>((i + 1) * per_block));
           if (!r.cache.is_cached(blocks[i])) {
-            // Only right if it was filled while an unfinished copy needed it.
-            if (!kept_out.contains(blocks[i]) || r.store.touched.contains(blocks[i])) {
+            // Only right if it was filled while an unfinished copy needed it,
+            // now or before in the same use of the block.
+            if (!kept_out.contains(blocks[i])) {
               require(r.store.busy(blocks[i]), at + ": a full block isn't in the prefix cache");
               kept_out.insert(blocks[i]);
             }
@@ -838,6 +854,10 @@ void random_operations(std::uint64_t buckets, unsigned salt) {
           const auto [known, added] = content.emplace(blocks[i], prefix);
           require(added || known->second == prefix, at + ": a block is shared by two different prefixes");
         }
+      }
+      for (BlockId b = 0; b < total; ++b) {
+        // Free or held, so it was taken anew if it is used again.
+        if (!in_use.contains(b)) kept_out.erase(b);
       }
       std::set<Tokens> different;
       for (const auto& [b, prefix] : content) {

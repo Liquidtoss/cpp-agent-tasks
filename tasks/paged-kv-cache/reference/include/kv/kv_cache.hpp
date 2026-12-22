@@ -68,6 +68,7 @@ class KvCache {
   struct Block {
     std::size_t users = 0;  // sequences that use it
     bool cached = false;
+    bool kept_out = false;  // of the cache, until it is taken again
     // The hash up to the end of this block, set once it is full, and the tokens
     // up to there, set only while it is cached. This is no link to the block before
     // it, because that one can be evicted first, when a copy still needs this one.
