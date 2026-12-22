@@ -26,3 +26,10 @@ Rules for any coding agent (Claude Code, Codex) that builds or changes tasks or 
 
 - Don't commit `runs/`; it holds raw transcripts. Curated results go in `results/`.
 - Never commit API keys or tokens.
+
+## Agent skills
+
+- Plan, build, test, review and ship with the `flow` skill (`.claude/skills/flow/SKILL.md`).
+- Specs and tickets are Markdown files in `.scratch/`. See `docs/agents/issue-tracker.md`.
+- Glossary and decision records: see `docs/agents/domain.md`.
+- Sources and local changes: `.claude/skills/SOURCES.md`.
