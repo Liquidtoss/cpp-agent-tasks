@@ -31,7 +31,7 @@ Rules for any coding agent (Claude Code, Codex) that builds or changes tasks or 
 
 The workflow skills are not in this repository. They come from three plugins on the owner's Claude account: `factory`, `pstack` and `mattpocock-skills`. If a session doesn't list them, work without them and say so.
 
-- Drive substantial changes with `/factory:autopilot`. Use `/factory:flow` for small ones, or when the user asks for the cheaper route.
+- Use `/factory:lite` for a routine change. Use `/factory:autopilot` for hard or new work, or when Lite hands a job up.
 - Prove a change with the `verify-harness` skill (`.claude/skills/verify-harness/SKILL.md`).
 - Never without the user's word in this run: starting agent trials, or changing `run-request.toml` or `republish-request.toml`. A change to either on `main` starts paid runs. The ask-first list in `docs/plan.md` applies to every skill.
 - Never run a comment-removing skill such as `no-comments` on `tasks/`. Comments there are part of the benchmark.
