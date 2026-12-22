@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .agents import MutantAgent, NoopAgent, ReferenceAgent
@@ -14,7 +15,7 @@ from .run import run_trial
 from .task import Task, layout_problems
 
 
-def validate(task: Task, backend, runs: int, keep: Path | None = None) -> bool:
+def validate(task: Task, backend, runs: int, keep: Path | None = None, jobs: int = 1) -> bool:
     print(f"== {task.id}")
     ok = True
     for problem in layout_problems(task):
@@ -23,11 +24,20 @@ def validate(task: Task, backend, runs: int, keep: Path | None = None) -> bool:
 
     base = keep or Path(tempfile.mkdtemp(prefix=f"validate-{task.id}-"))
 
-    def trials(agent, n: int) -> list[dict]:
-        return [run_trial(task, agent, backend, base / agent.name.replace(":", "-") / f"run-{i}")["grade"]
+    # Trials are independent, so up to `jobs` of them run at once. The report
+    # keeps their order.
+    pool = ThreadPoolExecutor(max_workers=jobs)
+
+    def trials(agent, n: int) -> list:
+        return [pool.submit(run_trial, task, agent, backend, base / agent.name.replace(":", "-") / f"run-{i}")
                 for i in range(1, n + 1)]
 
-    for i, g in enumerate(trials(ReferenceAgent(), runs), 1):
+    reference = trials(ReferenceAgent(), runs)
+    wrong = [(agent, trials(agent, n))
+             for agent, n in [(NoopAgent(), 1)] + [(MutantAgent(m), runs) for m in task.mutants()]]
+    pool.shutdown(wait=False)
+
+    for i, g in enumerate((t.result()["grade"] for t in reference), 1):
         if g["passed"]:
             print(f"  ok    reference run {i}: all {len(g['checks'])} checks pass")
         else:
@@ -35,8 +45,8 @@ def validate(task: Task, backend, runs: int, keep: Path | None = None) -> bool:
             failed = "; ".join(f"{c['name']}: {c['detail']}" for c in g["checks"] if not c["passed"])
             print(f"  BAD   reference run {i} failed: {failed or 'unexpected checks ' + str(g['unexpected_checks'])}")
 
-    for agent, n in [(NoopAgent(), 1)] + [(MutantAgent(m), runs) for m in task.mutants()]:
-        for i, g in enumerate(trials(agent, n), 1):
+    for agent, started in wrong:
+        for i, g in enumerate((t.result()["grade"] for t in started), 1):
             caught = [c["name"] for c in g["checks"] if not c["passed"]]
             if g["passed"]:
                 ok = False

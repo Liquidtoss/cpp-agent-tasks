@@ -14,6 +14,6 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Add `-DBUS_SANITIZE=ON` to the first command, in a separate build directory, for AddressSanitizer and UndefinedBehaviorSanitizer.
+Add `-DBUS_SANITIZE=ON` to the first command, in a separate build directory, for AddressSanitizer and UndefinedBehaviorSanitizer, or `-DBUS_TSAN=ON` for ThreadSanitizer.
 
 Every `.cpp` file in `tests/` becomes its own test executable.

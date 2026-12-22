@@ -1,6 +1,8 @@
 // Hidden checks for BUS-88. Each check runs in its own process:
 //   test_hidden --list      prints the check names, one per line
 //   test_hidden <check>     prints PASS, or FAIL <reason>; exit code 0 or 1
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -10,6 +12,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -21,7 +24,7 @@ using bus::EventBus;
 using bus::Subscription;
 
 namespace {
-long g_allocations = 0;
+std::atomic<long> g_allocations{0};
 }
 
 // Called by AddressSanitizer for every heap allocation, however it is made.
@@ -343,6 +346,15 @@ void destroy_bus_in_nested_publish() {
   require_calls(calls, "1D2", "the bus destroyed three publishes deep");
 }
 
+void destroy_bus_in_handler_destructor() {
+  auto bus = std::make_unique<EventBus>();
+  bool other_gone = false;
+  Subscription other = bus->subscribe(1, 0, [t = track([&] { other_gone = true; })](const Event&) {});
+  Subscription s = bus->subscribe(1, 0, [&, t = track([&] { bus.reset(); })](const Event&) {});
+  s.reset();
+  require(!bus && other_gone && !other.active(), "a handler whose destructor destroys the bus");
+}
+
 void throw_after_destroying_bus() {
   auto bus = std::make_unique<EventBus>();
   bool gone = false;
@@ -497,6 +509,337 @@ void alarm_panel_unchanged() {
   require(!panel.listening(), "a muted panel is still listening");
 }
 
+// --- Several threads. A deadlock ends in the grader's timeout. ---
+
+using namespace std::chrono_literals;
+
+// Something that happens once. wait() blocks until it has happened.
+class Signal {
+ public:
+  void set() {
+    happened_ = true;
+    happened_.notify_all();
+  }
+  void wait() const { happened_.wait(false); }
+  bool is_set() const { return happened_; }
+
+ private:
+  std::atomic<bool> happened_{false};
+};
+
+// Time for another thread to do something it must not do.
+void linger() { std::this_thread::sleep_for(60ms); }
+
+void same_handler_on_two_threads() {
+  // Both calls must be running at once to get past the first line.
+  EventBus bus;
+  std::atomic<int> inside{0}, calls{0};
+  Subscription s = bus.subscribe(1, 0, [&](const Event&) {
+    if (++inside == 2) inside.notify_all();
+    for (int n = inside; n < 2; n = inside) inside.wait(n);
+    ++calls;
+  });
+  std::thread other([&] { bus.publish({1, 0}); });
+  bus.publish({1, 0});
+  other.join();
+  require(calls == 2, "two threads publish at once");
+}
+
+void bus_is_free_while_a_handler_runs() {
+  EventBus bus;
+  std::atomic<int> calls{0};
+  Subscription late;
+  Subscription running = bus.subscribe(1, 5, [&](const Event& e) {
+    if (e.value != 1) return;
+    std::thread other([&] {
+      late = bus.subscribe(1, 0, [&](const Event&) { ++calls; });
+      require(bus.subscriber_count(1) == 2 && late.active(), "subscribing while a handler runs on another thread");
+      bus.publish({1, 0});
+      Subscription brief = bus.subscribe(1, 0, [](const Event&) {});
+      brief.reset();
+    });
+    other.join();
+  });
+  bus.publish({1, 1});
+  require(calls == 1, "a handler added by another thread during a publish must get later publishes only, got " + std::to_string(calls));
+}
+
+void reset_waits_for_other_thread() {
+  EventBus bus;
+  Signal entered;
+  std::atomic<bool> returned{false}, destroyed{false};
+  Subscription s = bus.subscribe(1, 0, [&, t = track([&] { linger(); destroyed = true; })](const Event&) {
+    entered.set();
+    linger();
+    returned = true;
+  });
+  std::thread publisher([&] { bus.publish({1, 0}); });
+  entered.wait();
+  s.reset();
+  require(returned, "reset() returned while the handler was running on another thread");
+  require(destroyed, "reset() returned before the handler, which ran on another thread, was destroyed");
+  publisher.join();
+}
+
+void reset_waits_for_every_call() {
+  EventBus bus;
+  std::atomic<int> entered{0}, returned{0};
+  Subscription s = bus.subscribe(1, 0, [&](const Event& e) {
+    ++entered;
+    entered.notify_all();
+    std::this_thread::sleep_for(20ms * e.value);
+    ++returned;
+  });
+  std::vector<std::thread> publishers;
+  for (int i = 1; i <= 4; ++i) publishers.emplace_back([&, i] { bus.publish({1, i}); });
+  for (int n = entered; n < 4; n = entered) entered.wait(n);
+  s.reset();
+  require(returned == 4, "reset() returned after " + std::to_string(returned) + " of 4 calls on other threads");
+  for (auto& p : publishers) p.join();
+}
+
+void reset_waits_after_an_exception() {
+  EventBus bus;
+  Signal entered;
+  std::atomic<bool> destroyed{false};
+  Subscription s = bus.subscribe(1, 0, [&, t = track([&] { destroyed = true; })](const Event&) {
+    entered.set();
+    linger();
+    throw 5;
+  });
+  std::thread publisher([&] {
+    bool caught = false;
+    try {
+      bus.publish({1, 0});
+    } catch (int) {
+      caught = true;
+    }
+    require(caught, "the exception must reach the publisher");
+    // This thread isn't running a handler any more, so its reset() waits again.
+    Signal busy;
+    std::atomic<bool> returned{false};
+    Subscription slow = bus.subscribe(2, 0, [&](const Event&) {
+      busy.set();
+      linger();
+      returned = true;
+    });
+    std::thread third([&] { bus.publish({2, 0}); });
+    busy.wait();
+    slow.reset();
+    require(returned, "reset() didn't wait on a thread whose earlier publish ended with an exception");
+    third.join();
+  });
+  entered.wait();
+  s.reset();
+  require(destroyed, "reset() returned before a handler that threw was destroyed");
+  publisher.join();
+}
+
+void handlers_reset_each_other() {
+  EventBus bus;
+  Subscription a, b;
+  Signal a_runs, b_runs;
+  std::atomic<int> destroyed{0};
+  a = bus.subscribe(1, 0, [&, t = track([&] { ++destroyed; })](const Event&) {
+    a_runs.set();
+    b_runs.wait();
+    b.reset();
+  });
+  b = bus.subscribe(2, 0, [&, t = track([&] { ++destroyed; })](const Event&) {
+    b_runs.set();
+    a_runs.wait();
+    a.reset();
+  });
+  std::thread other([&] { bus.publish({2, 0}); });
+  bus.publish({1, 0});
+  other.join();
+  require(destroyed == 2, "two handlers that reset each other: " + std::to_string(destroyed) + " of 2 destroyed");
+  require(bus.subscriber_count(1) + bus.subscriber_count(2) == 0, "two handlers that reset each other are still subscribed");
+}
+
+void reset_inside_handler_never_waits() {
+  // The reset() runs in a nested publish, on a handler that waits for it.
+  EventBus bus;
+  Signal victim_runs, reset_done;
+  std::atomic<bool> gone{false}, gone_early{false};
+  Subscription victim = bus.subscribe(1, 0, [&, t = track([&] { gone = true; })](const Event&) {
+    victim_runs.set();
+    reset_done.wait();
+    linger();
+    gone_early = gone.load();
+  });
+  Subscription outer = bus.subscribe(2, 0, [&](const Event&) { bus.publish({3, 0}); });
+  Subscription inner = bus.subscribe(3, 0, [&](const Event&) {
+    victim.reset();
+    require(!victim.active(), "active() is true after reset()");
+    reset_done.set();
+  });
+  std::thread other([&] {
+    bus.publish({1, 0});
+    require(gone, "the thread that ran the handler last must destroy it before its publish returns");
+  });
+  victim_runs.wait();
+  bus.publish({2, 0});
+  other.join();
+  require(!gone_early, "a handler was destroyed while another thread was running it");
+}
+
+void handler_of_another_bus_waits() {
+  EventBus bus, other_bus;
+  Signal entered;
+  std::atomic<bool> returned{false};
+  Subscription slow = bus.subscribe(1, 0, [&](const Event&) {
+    entered.set();
+    linger();
+    returned = true;
+  });
+  Subscription resetter = other_bus.subscribe(1, 0, [&](const Event&) {
+    slow.reset();
+    require(returned, "reset() must wait in a handler of a different bus");
+  });
+  std::thread publisher([&] { bus.publish({1, 0}); });
+  entered.wait();
+  other_bus.publish({1, 0});
+  publisher.join();
+}
+
+void waiting_reset_blocks_nobody() {
+  EventBus bus;
+  Signal entered, release;
+  std::atomic<bool> other_called{false};
+  Subscription slow = bus.subscribe(1, 5, [&](const Event& e) {
+    if (e.value != 1) return;
+    entered.set();
+    release.wait();
+  });
+  Subscription next = bus.subscribe(1, 1, [&](const Event& e) {
+    if (e.value == 2) other_called = true;
+  });
+  std::thread publisher([&] { bus.publish({1, 1}); });
+  entered.wait();
+  std::thread waiter([&] { slow.reset(); });
+  while (bus.subscriber_count(1) != 1) std::this_thread::sleep_for(1ms);
+  bus.publish({1, 2});
+  { Subscription more = bus.subscribe(1, 0, [](const Event&) {}); }
+  require(other_called, "a publish while another thread waits in reset()");
+  release.set();
+  waiter.join();
+  publisher.join();
+}
+
+void bus_is_free_while_a_handler_is_destroyed() {
+  // Once by reset(), once by the publish that ran the handler last.
+  for (const bool running : {false, true}) {
+    EventBus bus;
+    int calls = 0;
+    Subscription other = bus.subscribe(2, 0, [&](const Event&) { ++calls; });
+    Subscription s = bus.subscribe(1, 0, [&, t = track([&] {
+      std::thread([&] {
+        bus.publish({2, 0});
+        Subscription brief = bus.subscribe(1, 0, [](const Event&) {});
+      }).join();
+    })](const Event&) { s.reset(); });
+    if (running) bus.publish({1, 0});
+    else s.reset();
+    require(calls == 1, "another thread uses the bus while a handler is destroyed");
+  }
+}
+
+void bus_destructor_waits() {
+  auto bus = std::make_unique<EventBus>();
+  Signal entered;
+  std::atomic<bool> returned{false}, destroyed{false};
+  std::atomic<int> after{0};
+  Subscription a = bus->subscribe(1, 5, [&, t = track([&] { linger(); destroyed = true; })](const Event&) {
+    entered.set();
+    linger();
+    returned = true;
+  });
+  Subscription b = bus->subscribe(1, 1, [&](const Event&) { ++after; });
+  EventBus* raw = bus.get();
+  std::thread publisher([&] { raw->publish({1, 0}); });
+  entered.wait();
+  bus.reset();
+  require(returned && destroyed, "the bus destructor returned before a handler on another thread had returned and was destroyed");
+  publisher.join();
+  require(after == 0, "a publish on another thread called a handler after the bus was destroyed");
+  require(!a.active() && !b.active(), "active() is true after the bus was destroyed");
+}
+
+void handler_destroys_bus_used_by_other_thread() {
+  auto bus = std::make_unique<EventBus>();
+  Signal slow_runs, bus_gone;
+  std::atomic<bool> gone{false}, gone_early{false};
+  std::atomic<int> after{0};
+  std::vector<Subscription> subs;
+  subs.push_back(bus->subscribe(1, 5, [&, t = track([&] { gone = true; })](const Event&) {
+    slow_runs.set();
+    bus_gone.wait();
+    linger();
+    gone_early = gone.load();
+  }));
+  subs.push_back(bus->subscribe(1, 1, [&](const Event&) { ++after; }));
+  subs.push_back(bus->subscribe(2, 1, [&](const Event&) {
+    bus.reset();
+    bus_gone.set();
+  }));
+  EventBus* raw = bus.get();
+  std::thread publisher([&] { raw->publish({1, 0}); });
+  slow_runs.wait();
+  raw->publish({2, 0});
+  publisher.join();
+  require(gone && !gone_early && after == 0, "a handler destroyed the bus while another thread was running a different handler");
+}
+
+// Threads that subscribe, publish and unsubscribe as fast as they can. What a
+// handler uses is deleted right after its reset(), so a late call is an error
+// for the sanitizers.
+void hammer() {
+  auto bus = std::make_unique<EventBus>();
+  std::atomic<bool> stop{false};
+  std::atomic<long> calls{0};
+  std::vector<std::thread> threads;
+  for (unsigned id = 0; id < 4; ++id) {
+    threads.emplace_back([&, id] {
+      std::mt19937 rng(id + 1);
+      struct Target {
+        std::unique_ptr<long> seen = std::make_unique<long>(0);
+        Subscription token;
+      };
+      std::vector<Target> targets(4);
+      while (!stop) {
+        Target& t = targets[rng() % targets.size()];
+        switch (rng() % 4) {
+          case 0:
+            t.token.reset();
+            t.seen = std::make_unique<long>(0);
+            break;
+          case 1: {
+            t.token.reset();
+            t.seen = std::make_unique<long>(0);
+            t.token = bus->subscribe(rng() % 2, static_cast<int>(rng() % 3), [&, seen = t.seen.get()](const Event& e) {
+              std::atomic_ref<long>(*seen).fetch_add(1);
+              ++calls;
+              if (e.value == 0) {
+                Subscription brief = bus->subscribe(e.topic, 1, [](const Event&) {});
+                bus->publish({1 - e.topic, 1});
+              }
+            });
+            break;
+          }
+          default:
+            bus->publish({static_cast<bus::Topic>(rng() % 2), static_cast<std::int64_t>(rng() % 3)});
+        }
+      }
+    });
+  }
+  std::this_thread::sleep_for(1500ms);
+  stop = true;
+  for (auto& t : threads) t.join();
+  require(calls > 0, "no handler was called");
+  require(bus->subscriber_count(0) + bus->subscriber_count(1) == 0, "handlers are left after all threads finished");
+}
+
 // Random scripts of nested operations, compared with a simple model.
 void random_scripts() {
   for (unsigned seed = 1; seed <= 400; ++seed) {
@@ -612,12 +955,26 @@ const std::vector<std::pair<std::string, void (*)()>> kChecks = {
     {"destroy_bus_in_handler", destroy_bus_in_handler},
     {"destroy_bus_in_nested_publish", destroy_bus_in_nested_publish},
     {"destroy_bus_with_owned_subscriptions", destroy_bus_with_owned_subscriptions},
+    {"destroy_bus_in_handler_destructor", destroy_bus_in_handler_destructor},
     {"throw_after_destroying_bus", throw_after_destroying_bus},
     {"subscription_outlives_bus", subscription_outlives_bus},
     {"exception_leaves_bus_usable", exception_leaves_bus_usable},
     {"publish_does_not_allocate", publish_does_not_allocate},
     {"alarm_panel_unchanged", alarm_panel_unchanged},
     {"random_scripts", random_scripts},
+    {"same_handler_on_two_threads", same_handler_on_two_threads},
+    {"bus_is_free_while_a_handler_runs", bus_is_free_while_a_handler_runs},
+    {"reset_waits_for_other_thread", reset_waits_for_other_thread},
+    {"reset_waits_for_every_call", reset_waits_for_every_call},
+    {"reset_waits_after_an_exception", reset_waits_after_an_exception},
+    {"handlers_reset_each_other", handlers_reset_each_other},
+    {"reset_inside_handler_never_waits", reset_inside_handler_never_waits},
+    {"handler_of_another_bus_waits", handler_of_another_bus_waits},
+    {"waiting_reset_blocks_nobody", waiting_reset_blocks_nobody},
+    {"bus_is_free_while_a_handler_is_destroyed", bus_is_free_while_a_handler_is_destroyed},
+    {"bus_destructor_waits", bus_destructor_waits},
+    {"handler_destroys_bus_used_by_other_thread", handler_destroys_bus_used_by_other_thread},
+    {"hammer", hammer},
 };
 
 }  // namespace

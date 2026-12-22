@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -67,8 +68,13 @@ class DockerBackend:
             raise SystemExit(f"{docker} not found; use --backend local")
         self.docker = docker
         self._built: dict[str, str] = {}
+        self._building = threading.Lock()  # validate runs trials at once
 
     def _image(self, task: Task, agents: bool) -> str:
+        with self._building:
+            return self._build(task, agents)
+
+    def _build(self, task: Task, agents: bool) -> str:
         key = f"{task.id}:{'agents' if agents else 'base'}"
         if key in self._built:
             return self._built[key]

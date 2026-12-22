@@ -18,9 +18,9 @@ void expect(bool ok, const char* what) {
 
 struct CountingStore : kv::BlockStore {
   void write(kv::BlockId, std::size_t, kv::Token) override { ++writes; }
-  void copy(kv::BlockId, kv::BlockId, std::size_t) override { ++copies; }
+  kv::CopyId copy(kv::BlockId, kv::BlockId, std::size_t) override { return ++copies; }
   int writes = 0;
-  int copies = 0;
+  kv::CopyId copies = 0;
 };
 
 }  // namespace

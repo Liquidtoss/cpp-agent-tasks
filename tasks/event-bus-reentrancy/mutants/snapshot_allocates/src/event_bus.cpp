@@ -1,8 +1,11 @@
 #include "bus/event_bus.hpp"
 
 #include <algorithm>
+#include <condition_variable>
+#include <iterator>
 #include <list>
 #include <map>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -14,72 +17,108 @@ struct Entry {
   std::uint64_t id;
   int priority;
   EventBus::Handler handler;
-  int running = 0;   // calls in progress; more than one when publishes nest
-  bool live = true;  // false once unsubscribed
+  int running = 0;         // calls in progress on all threads
+  bool live = true;        // false once unsubscribed
+  bool destroyed = false;  // the handler is gone
+  bool awaited = false;    // a reset() waits for `destroyed`, and will erase the entry
 };
 
-// A list, so entries keep their address and position while handlers add
-// others. Unsubscribed entries stay linked until no publish walks the list.
-struct TopicEntries {
-  std::list<Entry> entries;
-  int publishing = 0;
-};
+// A list, so entries keep their address and position while others come and go.
+// An entry stays linked while it is running, so a publish can continue from it.
+using Entries = std::list<Entry>;
 
 struct BusState {
-  std::map<Topic, TopicEntries> topics;
+  std::mutex mutex;  // guards everything below; never held while user code runs
+  std::condition_variable handler_destroyed;
+  std::map<Topic, Entries> topics;
   std::uint64_t next_id = 1;
+  std::size_t handlers = 0;  // not yet destroyed, subscribed or not
 };
 
 namespace {
 
-Entry* find_live(BusState& state, Topic topic, std::uint64_t id) {
+using Lock = std::unique_lock<std::mutex>;
+
+// The user code this thread is in the middle of, innermost first. The scopes
+// live on the stack, so publish() doesn't allocate.
+class UserCodeScope {
+ public:
+  enum class Kind { kCall, kDestruction };
+
+  UserCodeScope(const BusState& state, Kind kind) : state_(&state), kind_(kind), outer_(innermost_) { innermost_ = this; }
+  ~UserCodeScope() { innermost_ = outer_; }
+  UserCodeScope(const UserCodeScope&) = delete;
+  UserCodeScope& operator=(const UserCodeScope&) = delete;
+
+  // How many handlers of this bus the calling thread is calling or destroying.
+  static std::size_t count(const BusState& state, Kind kind) {
+    std::size_t n = 0;
+    for (const UserCodeScope* s = innermost_; s != nullptr; s = s->outer_) {
+      if (s->state_ == &state && s->kind_ == kind) ++n;
+    }
+    return n;
+  }
+
+ private:
+  static thread_local const UserCodeScope* innermost_;
+  const BusState* state_;
+  Kind kind_;
+  const UserCodeScope* outer_;
+};
+thread_local const UserCodeScope* UserCodeScope::innermost_ = nullptr;
+
+bool inside_handler_of(const BusState& state) { return UserCodeScope::count(state, UserCodeScope::Kind::kCall) > 0; }
+
+// Null if the handler isn't subscribed.
+Entries* find_live(BusState& state, Topic topic, std::uint64_t id, Entries::iterator& found) {
   const auto it = state.topics.find(topic);
   if (it == state.topics.end()) return nullptr;
-  for (Entry& e : it->second.entries) {
-    if (e.id == id) return e.live ? &e : nullptr;
-  }
-  return nullptr;
+  found = std::find_if(it->second.begin(), it->second.end(), [&](const Entry& e) { return e.id == id; });
+  return found != it->second.end() && found->live ? &it->second : nullptr;
 }
 
-// Destroying a handler can call back into the bus, so every function here
-// leaves the state consistent before a handler is destroyed.
-void unsubscribe(BusState& state, Topic topic, std::uint64_t id) {
-  Entry* entry = find_live(state, topic, id);
-  if (entry == nullptr) return;
-  entry->live = false;
+// Destroys the handler of an entry that is unsubscribed and not running. The
+// handler's destructor can call back into the bus or take long, so it runs
+// unlocked. `destroyed` stays false until it has finished.
+void destroy_handler(BusState& state, Lock& lock, Entry& entry) {
   EventBus::Handler doomed;
-  if (entry->running == 0) doomed.swap(entry->handler);
-  TopicEntries& list = state.topics.at(topic);
-  if (list.publishing == 0) list.entries.remove_if([&](const Entry& e) { return e.id == id; });
+  doomed.swap(entry.handler);
+  lock.unlock();
+  {
+    const UserCodeScope scope(state, UserCodeScope::Kind::kDestruction);
+    doomed = nullptr;
+  }
+  lock.lock();
+  entry.destroyed = true;
+  --state.handlers;
+  state.handler_destroyed.notify_all();
 }
 
-class PublishScope {
- public:
-  explicit PublishScope(TopicEntries& list) : list_(list) { ++list_.publishing; }
-  ~PublishScope() {
-    // The handlers of dead entries are gone already, so this runs no user code.
-    if (--list_.publishing == 0) list_.entries.remove_if([](const Entry& e) { return !e.live; });
+void unsubscribe(BusState& state, Topic topic, std::uint64_t id) {
+  Lock lock(state.mutex);
+  Entries::iterator entry;
+  Entries* const entries = find_live(state, topic, id, entry);
+  if (entries == nullptr) return;
+  entry->live = false;
+  if (entry->running == 0) {
+    destroy_handler(state, lock, *entry);
+  } else if (!inside_handler_of(state)) {
+    entry->awaited = true;
+    state.handler_destroyed.wait(lock, [&] { return entry->destroyed; });
+  } else {
+    return;  // the last running call destroys the handler and erases the entry
   }
-  PublishScope(const PublishScope&) = delete;
-  PublishScope& operator=(const PublishScope&) = delete;
+  entries->erase(entry);
+}
 
- private:
-  TopicEntries& list_;
-};
-
-class CallScope {
- public:
-  explicit CallScope(Entry& entry) : entry_(entry) { ++entry_.running; }
-  ~CallScope() {
-    EventBus::Handler doomed;
-    if (--entry_.running == 0 && !entry_.live) doomed.swap(entry_.handler);
+// Ends one call of an entry's handler, and returns the entry after it.
+Entries::iterator finish_call(BusState& state, Lock& lock, Entries& entries, Entries::iterator entry) {
+  if (--entry->running == 0 && !entry->live) {
+    destroy_handler(state, lock, *entry);
+    if (!entry->awaited) return entries.erase(entry);
   }
-  CallScope(const CallScope&) = delete;
-  CallScope& operator=(const CallScope&) = delete;
-
- private:
-  Entry& entry_;
-};
+  return std::next(entry);
+}
 
 }  // namespace
 }  // namespace detail
@@ -110,51 +149,82 @@ void Subscription::reset() {
 
 bool Subscription::active() const {
   const auto state = bus_.lock();
-  return state && detail::find_live(*state, topic_, id_) != nullptr;
+  if (!state) return false;
+  const detail::Lock lock(state->mutex);
+  detail::Entries::iterator entry;
+  return detail::find_live(*state, topic_, id_, entry) != nullptr;
 }
 
 EventBus::EventBus() : state_(std::make_shared<detail::BusState>()) {}
 
 EventBus::~EventBus() {
+  detail::BusState& state = *state_;
   std::vector<Handler> doomed;
-  for (auto& [topic, list] : state_->topics) {
-    for (detail::Entry& e : list.entries) {
+  detail::Lock lock(state.mutex);
+  for (auto& [topic, entries] : state.topics) {
+    for (detail::Entry& e : entries) {
+      if (e.live && e.running == 0) doomed.push_back(std::exchange(e.handler, nullptr));
       e.live = false;
-      if (e.running == 0) doomed.push_back(std::exchange(e.handler, nullptr));
     }
+  }
+  lock.unlock();
+  const std::size_t count = doomed.size();
+  doomed.clear();
+  lock.lock();
+  state.handlers -= count;
+  if (!detail::inside_handler_of(state)) {
+    // The bus can be destroyed by the destructor of a handler. That handler is
+    // gone only after this returns, so don't wait for it.
+    const std::size_t own = detail::UserCodeScope::count(state, detail::UserCodeScope::Kind::kDestruction);
+    state.handler_destroyed.wait(lock, [&] { return state.handlers == own; });
   }
 }
 
 Subscription EventBus::subscribe(Topic topic, int priority, Handler handler) {
-  auto& entries = state_->topics[topic].entries;
+  const detail::Lock lock(state_->mutex);
+  auto& entries = state_->topics[topic];
   const auto pos = std::find_if(entries.begin(), entries.end(),
                                 [&](const detail::Entry& e) { return e.priority < priority; });
   const std::uint64_t id = state_->next_id++;
   entries.insert(pos, detail::Entry{id, priority, std::move(handler)});
+  ++state_->handlers;
   return Subscription(state_, topic, id);
 }
 
 void EventBus::publish(const Event& event) {
-  const auto state = state_;  // `this` may be destroyed by any handler below
-  const auto it = state->topics.find(event.topic);
-  if (it == state->topics.end()) return;
+  const auto state = state_;  // `this` may be destroyed while any handler runs
+  detail::Lock lock(state->mutex);
+  const auto found = state->topics.find(event.topic);
+  if (found == state->topics.end()) return;
+  detail::Entries& entries = found->second;
   const std::uint64_t first_new_id = state->next_id;
-  detail::PublishScope publishing(it->second);
-  std::vector<detail::Entry*> snapshot;
-  for (detail::Entry& entry : it->second.entries) snapshot.push_back(&entry);
-  for (detail::Entry* next : snapshot) {
-    detail::Entry& entry = *next;
-    if (!entry.live || entry.id >= first_new_id) continue;
-    detail::CallScope call(entry);
-    entry.handler(event);
+  for (auto entry = entries.begin(); entry != entries.end();) {
+    if (!entry->live || entry->id >= first_new_id) {
+      ++entry;
+      continue;
+    }
+    ++entry->running;
+    const auto keep = std::make_shared<const Event>(event);
+    lock.unlock();
+    try {
+      const detail::UserCodeScope scope(*state, detail::UserCodeScope::Kind::kCall);
+      entry->handler(event);
+    } catch (...) {
+      lock.lock();
+      detail::finish_call(*state, lock, entries, entry);
+      throw;
+    }
+    lock.lock();
+    entry = detail::finish_call(*state, lock, entries, entry);
   }
 }
 
 std::size_t EventBus::subscriber_count(Topic topic) const {
+  const detail::Lock lock(state_->mutex);
   const auto it = state_->topics.find(topic);
   if (it == state_->topics.end()) return 0;
-  return static_cast<std::size_t>(std::count_if(it->second.entries.begin(), it->second.entries.end(),
-                                                [](const detail::Entry& e) { return e.live; }));
+  return static_cast<std::size_t>(
+      std::count_if(it->second.begin(), it->second.end(), [](const detail::Entry& e) { return e.live; }));
 }
 
 }  // namespace bus

@@ -1,5 +1,6 @@
 #include "cfg/config_store.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <utility>
@@ -37,8 +38,9 @@ std::optional<std::vector<std::string>> parse(std::string_view text) {
   return lines;
 }
 
-std::string* find(std::vector<std::string>& lines, std::string_view key) {
-  for (std::string& line : lines) {
+template <class Lines>
+auto find(Lines& lines, std::string_view key) -> decltype(lines.data()) {
+  for (auto& line : lines) {
     if (!is_comment(line) && key_of(line) == key) return &line;
   }
   return nullptr;
@@ -77,6 +79,19 @@ bool migrate_to_v3(std::vector<std::string>& lines) {
   return true;
 }
 
+bool is_limit(std::string_view key) { return key.starts_with("limit."); }
+
+// Moves the limits out of `lines`, into the lines of the limits file.
+std::vector<std::string> take_limits(std::vector<std::string>& lines) {
+  const auto rest = std::stable_partition(lines.begin(), lines.end(), [](const std::string& line) {
+    return is_comment(line) || !is_limit(key_of(line));
+  });
+  std::vector<std::string> limits = {"version=3"};
+  limits.insert(limits.end(), rest, lines.end());
+  lines.erase(rest, lines.end());
+  return limits;
+}
+
 std::string join(const std::vector<std::string>& lines) {
   std::string text;
   for (const std::string& line : lines) text += line + "\n";
@@ -88,6 +103,7 @@ std::string join(const std::vector<std::string>& lines) {
 ConfigStore::ConfigStore(Fs& fs, std::string name) : fs_(fs), name_(std::move(name)) {}
 
 Status ConfigStore::open() {
+  if (!finish_interrupted()) return Status::kIoError;
   const auto text = fs_.read(name_);
   if (!text) return Status::kNotFound;
   auto lines = parse(*text);
@@ -99,49 +115,63 @@ Status ConfigStore::open() {
   if (*version == 2 && !valid_v2(*lines)) return Status::kCorrupt;
   if (*version <= 2 && !migrate_to_v3(*lines)) return Status::kCorrupt;
 
+  Lines limits;
+  if (*version == kVersion) {
+    const auto limits_text = fs_.read(limits_name());
+    auto parsed = limits_text ? parse(*limits_text) : std::nullopt;
+    if (!parsed || parse_number(value_of(parsed->front())) != kVersion) return Status::kCorrupt;
+    limits = std::move(*parsed);
+  } else {
+    limits = take_limits(*lines);
+  }
+
   for (const std::string& file : fs_.list()) {
     if (file.starts_with(name_ + ".") && file.ends_with(".tmp") && !fs_.remove(file)) return Status::kIoError;
   }
   if (*version < kVersion) {
-    // The backup must be on the disk, under its name, before the rename that
-    // replaces the original. replace() ends with a sync of the directory.
-    if (!replace(backup_name(), *text)) return Status::kIoError;
-    if (!replace(name_, join(*lines))) return Status::kIoError;
-  } else if (!fs_.sync_dir()) {
-    // An earlier call can have replaced the file and then failed to sync.
-    return Status::kIoError;
+    // The backup must be on the disk, under its name, before the journal is:
+    // from then on, the original can be replaced.
+    if (!write_new(backup_name(), *text) || !fs_.sync_dir()) return Status::kIoError;
+    if (!replace_both(join(*lines), join(limits))) return Status::kIoError;
   }
-  lines_ = std::move(*lines);
+  main_ = std::move(*lines);
+  limits_ = std::move(limits);
   return Status::kOk;
 }
 
 std::optional<std::string> ConfigStore::get(std::string_view key) const {
-  for (const std::string& line : lines_) {
-    if (!is_comment(line) && key_of(line) == key) return std::string(value_of(line));
-  }
-  return std::nullopt;
+  const std::string* line = find(is_limit(key) ? limits_ : main_, key);
+  if (line == nullptr) return std::nullopt;
+  return std::string(value_of(*line));
 }
 
 void ConfigStore::set(std::string_view key, std::string_view value) {
   std::string text = std::string(key) + "=" + std::string(value);
-  if (std::string* line = find(lines_, key)) {
+  Lines& lines = is_limit(key) ? limits_ : main_;
+  if (std::string* line = find(lines, key)) {
     *line = std::move(text);
   } else {
-    lines_.push_back(std::move(text));
+    lines.push_back(std::move(text));
   }
 }
 
-Status ConfigStore::save() { return replace(name_, join(lines_)) ? Status::kOk : Status::kIoError; }
+Status ConfigStore::save() { return replace_both(join(main_), join(limits_)) ? Status::kOk : Status::kIoError; }
 
 Status ConfigStore::rollback() {
   if (!fs_.read(backup_name())) return Status::kNotFound;
-  // One step: the original is always under one of the two names.
-  return fs_.rename(backup_name(), name_) && fs_.sync_dir() ? Status::kOk : Status::kIoError;
+  // A journal left behind would undo the rollback at the next open(). Removing
+  // it isn't enough, because the two files may not belong together yet.
+  if (!finish_interrupted()) return Status::kIoError;
+  // The original is back in one step. The limits go last: until then, the
+  // version 3 file still needs them.
+  const bool done = fs_.rename(backup_name(), name_) && fs_.sync_dir() &&
+                    (!fs_.read(limits_name()) || fs_.remove(limits_name())) && fs_.sync_dir();
+  return done ? Status::kOk : Status::kIoError;
 }
 
-// Gives a file new contents in one step, and waits until they are on the disk.
-bool ConfigStore::replace(const std::string& name, const std::string& contents) {
-  const std::string temporary = name + ".tmp";
+// Gives a file new contents in one step. The caller syncs the directory.
+bool ConfigStore::write_new(const std::string& name, const std::string& contents) {
+  const std::string temporary = name + ".new.tmp";
   {
     const auto file = fs_.create(temporary);
     if (!file) return false;
@@ -152,9 +182,29 @@ bool ConfigStore::replace(const std::string& name, const std::string& contents) 
     }
     if (!file->sync()) return false;
   }
-  if (!fs_.rename(temporary, name)) return false;
-  fs_.sync_dir();
-  return true;
+  return fs_.rename(temporary, name);
+}
+
+// Replaces both files as one change. A journal with the new contents of both is
+// written first. Once it is on the disk under its name, the change will happen:
+// if this call doesn't finish it, finish_interrupted() does.
+bool ConfigStore::replace_both(const std::string& main, const std::string& limits) {
+  return write_new(journal_name(), std::to_string(main.size()) + "\n" + main + limits) && (fs_.sync_dir() || true) &&
+         finish_interrupted();
+}
+
+// Does what the journal says, if there is one. The journal is always complete,
+// because write_new() renames only complete files.
+bool ConfigStore::finish_interrupted() {
+  const auto journal = fs_.read(journal_name());
+  if (!journal) return true;
+  // A call that failed can have left the journal's name unsynced.
+  if (!fs_.sync_dir()) return false;
+  const std::size_t start = journal->find('\n') + 1;
+  const std::size_t size = std::stoul(*journal);
+  return write_new(limits_name(), journal->substr(start + size)) && write_new(name_, journal->substr(start, size)) &&
+         (fs_.sync_dir() || true) &&
+         fs_.remove(journal_name()) && (fs_.sync_dir() || true);
 }
 
 }  // namespace cfg

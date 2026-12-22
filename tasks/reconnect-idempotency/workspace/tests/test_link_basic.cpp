@@ -5,6 +5,7 @@
 #include <deque>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "hostlink/command_client.hpp"
@@ -39,6 +40,16 @@ struct UpperCase final : Executor {
   int runs = 0;
 };
 
+// Every record is safe at once.
+struct MemoryJournal final : Journal {
+  std::vector<std::string> read() override { return records; }
+  void append(std::string record, std::function<void()> on_safe) override {
+    records.push_back(std::move(record));
+    on_safe();
+  }
+  std::vector<std::string> records;
+};
+
 // Connects both sides through two queues.
 struct Network final : HostPort, MachinePort {
   void connect() override { up = true; }
@@ -70,7 +81,8 @@ int main() {
   FakeClock clock;
   UpperCase executor;
   Network network;
-  CommandServer server(network, executor, clock);
+  MemoryJournal journal;
+  CommandServer server(network, executor, journal, clock);
   CommandClient client(77, network, clock);
   std::vector<std::string> results;
   const auto collect = [&](const Outcome& o) { results.push_back(o.result); };

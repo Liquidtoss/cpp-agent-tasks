@@ -8,6 +8,7 @@ Five tasks, one per area, run with Claude models only. This comes before the sta
 
 - [x] Four new tasks: `event-bus-reentrancy`, `reconnect-idempotency`, `crash-safe-config` and `paged-kv-cache`. `arbiter-stuck-owner` stays as it is.
 - [ ] Pilot: 2 trials per model (Sonnet 5.6, Opus 5.6) on each new task. Not counted in the results. Fix task flaws. A new task that every pilot trial passes gets one round of hardening and a second pilot.
+  - Pilot 1, December 22: all 16 trials passed every check, so all four tasks were hardened. The event bus is now used by several threads, the KV cache's device copies finish later, the configuration is split over two files that must change together, and the machine's side of the link can restart.
 - [ ] Final run: 10 trials per model on all five tasks, with the count fixed in advance. Each task gets 5 per model before any gets 10. The aim is 3 to 7 passes out of 10; a task that turns out easier or harder is reported that way.
 - [ ] `FAILURES.md` for each task, results in the README and `docs/results.md`.
 - [ ] A walkthrough with diagrams.

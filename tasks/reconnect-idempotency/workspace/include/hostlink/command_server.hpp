@@ -8,7 +8,7 @@ namespace hostlink {
 // The machine's side of the link: runs commands and sends back their results.
 class CommandServer {
  public:
-  CommandServer(MachinePort& port, Executor& executor, const Clock& clock);
+  CommandServer(MachinePort& port, Executor& executor, Journal& journal, const Clock& clock);
 
   // Called often by the event loop.
   void tick();
@@ -20,6 +20,7 @@ class CommandServer {
  private:
   MachinePort& port_;
   Executor& executor_;
+  Journal& journal_;
   const Clock& clock_;
 };
 
