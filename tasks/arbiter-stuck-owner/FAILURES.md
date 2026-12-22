@@ -1,9 +1,36 @@
 # Failure analysis: arbiter-stuck-owner
 
-This file covers two sets of trials on the same task version (the files as of commit `0edb988`; only this file has changed since):
+This file covers three sets of trials on the same task version (the files as of commit `0edb988`; only this file has changed since):
 
-1. [After Stage 1](#after-stage-1-175-trials): 175 trials, December 17 to 21.
-2. [Stage 1](#stage-1-20-trials): 20 trials, December 17, with the detailed analysis of the failure mode.
+1. [The 5.6 models](#the-56-models-20-trials): 20 trials, December 22.
+2. [After Stage 1](#after-stage-1-175-trials): 175 trials, December 17 to 21.
+3. [Stage 1](#stage-1-20-trials): 20 trials, December 17, with the detailed analysis of the failure mode.
+
+## The 5.6 models: 20 trials
+
+**Sonnet 5.6 and Opus 5.6 both passed 10 of 10. No trial made the missed-grant mistake behind all 68 failures of the 5.5 models described below.**
+
+| Model | Passed | 95% Wilson | Mean turns | Mean time | Cost per trial |
+|---|---|---|---|---|---|
+| claude-sonnet-5-6 | 10/10 | 72% to 100% | 5.3 | 1.8 min | $0.21 |
+| claude-opus-5-6 | 10/10 | 72% to 100% | 4.2 | 2.1 min | $0.43 |
+
+The number of trials was fixed in advance. Claude Code was 2.1.355. Per-trial data: `results/2026-12-22-arbiter-stuck-owner-claude-code-*.json`.
+
+**How sure is the improvement?** Against the 175 trials after Stage 1 (two-sided Fisher exact):
+
+| | 5.5 | 5.6 | p |
+|---|---|---|---|
+| Sonnet | 52/92 (57%) | 10/10 | 0.006 |
+| Opus | 63/83 (76%) | 10/10 | 0.11 |
+
+The Sonnet gain is clear. The Opus gain could still be chance. Claude Code was also slightly newer (2.1.355 against 2.1.352 and 2.1.353), so the model isn't the only thing that changed.
+
+**The 5.6 models think of the case.** 15 of 20 final messages (Sonnet 7, Opus 8) describe a lease that runs out between the grant and the wake-up, against 38 of 175 for the 5.5 models. Sonnet, `five-tasks-final-1` trial 02: "Lease expires before a waiting `claim()` wakes up: `claim()` doesn't return without the lift. It goes back to the front of the queue". It also ran a stress test that "hit it 19,992 times in 20,000 runs".
+
+**One wait condition looks like the old bug and isn't.** Sonnet, `five-tasks-final-3` trial 03, waits for `holder_ == id`. It leaves the request in the queue until the waiting thread has woken up, so a stacker that loses its grant gets another one.
+
+**No lucky passes.** All 20 solutions were built again and passed every functional check, and 20 more runs each of `slow_waiter_loses_grant` (1,000 rounds per trial).
 
 ## After Stage 1: 175 trials
 
