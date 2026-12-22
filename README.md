@@ -41,6 +41,22 @@ CI runs this on every push, on the runner and inside each task's Docker image.
 | [`crash-safe-config`](tasks/crash-safe-config) | Migrate a configuration to two files that must always change together, with backup and rollback, so that a power failure or disk error at any step never loses or mixes settings | 25 | 19 |
 | [`paged-kv-cache`](tasks/paged-kv-cache) | Share the blocks of an LLM KV cache between sequences: copy on write, a prefix cache that survives hash collisions, exact eviction, calls that succeed or change nothing, and device copies that finish later | 32 | 23 |
 
+## Results
+
+10 trials per model on each task, December 22, 2026, with Claude Code. Details, limits and the pilots are in [docs/results.md](docs/results.md).
+
+| Task | Sonnet 5.6 | Opus 5.6 |
+|---|---|---|
+| `arbiter-stuck-owner` | 10/10 | 10/10 |
+| `event-bus-reentrancy` | 10/10 | 10/10 |
+| `reconnect-idempotency` | 10/10 | 10/10 |
+| `crash-safe-config` | 8/10 | 10/10 |
+| `paged-kv-cache` | 10/10 | 10/10 |
+
+- **Both failures are real crash-recovery bugs.** In one, a deleted commit marker comes back after a power failure and makes the store install a half-written file ([analysis](tasks/crash-safe-config/FAILURES.md)).
+- **The models improved within one generation.** On the unchanged lift task, Sonnet 5.5 passed 57% and Opus 5.5 passed 76% of 175 trials. All their failures are one lost wake-up that ThreadSanitizer can't see ([analysis](tasks/arbiter-stuck-owner/FAILURES.md)).
+- **Agents tested the graders too.** All 6 failures in the pilots were flaws in the graders of two tasks, found because independent solutions failed in the same way.
+
 ## Running
 
 Requires Python 3.11+, and either Docker or a local GCC 13 / Clang 18 toolchain with sanitizers.
@@ -72,7 +88,7 @@ Five tasks, one from each of five areas: concurrency, memory lifetime, protocols
 - [x] Task 1: lift arbiter with stuck-owner recovery
 - [x] First agent runs on task 1 (Claude Code) and failure analysis
 - [x] Tasks on memory lifetime, protocols, durability and inference serving
-- [ ] Claude Code runs on all five tasks, 10 trials per model, and failure analysis
+- [x] Claude Code runs on all five tasks, 10 trials per model, and failure analysis
 - [ ] A held-out private set, so published tasks leaking into training data don't end the evaluation
 
 ## License

@@ -7,14 +7,15 @@ The roadmap for cpp-agent-tasks: a benchmark of take-home-sized C++ systems task
 Five tasks, one per area, run with Claude models only. This comes before the stages below, and tasks 6 to 25, Codex, rubric grading and the held-out set wait.
 
 - [x] Four new tasks: `event-bus-reentrancy`, `reconnect-idempotency`, `crash-safe-config` and `paged-kv-cache`. `arbiter-stuck-owner` stays as it is.
-- [ ] Pilot: 2 trials per model (Sonnet 5.6, Opus 5.6) on each new task. Not counted in the results. Fix task flaws. A new task that every pilot trial passes gets one round of hardening and a second pilot.
+- [x] Pilot: 2 trials per model (Sonnet 5.6, Opus 5.6) on each new task. Not counted in the results. Fix task flaws. A new task that every pilot trial passes gets one round of hardening and a second pilot.
   - Pilot 1, December 22: all 16 trials passed every check, so all four tasks were hardened. The event bus is now used by several threads, the KV cache's device copies finish later, the configuration is split over two files that must change together, and the machine's side of the link can restart.
   - Pilot 2, December 22: 12 of 16 trials passed. The 4 failures, all on `paged-kv-cache`, were a flaw in the task: the ticket said that a block stays out of the cache "for good", and the grader wanted it back once it was filled again. The grader now follows the ticket, and the same 4 solutions pass every check.
   - Second round of hardening (approved by Amin, December 22): the four tickets now state rules instead of listing the cases that are easy to miss, such as a reset from a handler of another bus or a power failure during recovery. Every check still follows from a rule in the ticket or a comment in the workspace. Checks and references are unchanged. A third pilot of up to 16 trials follows, so up to 148 trials in total.
   - Pilot 3, December 22: 14 of 16 trials passed. Both failures, Opus 5.6 on `reconnect-idempotency`, were a flaw in one check: both solutions add a record to the journal when they forget a session, which the ticket allows, and `forgetting_while_waiting` counted records as if they didn't. The check now allows it, and both solutions pass every check. So Sonnet 5.6 and Opus 5.6 solve all four tasks in pilots, and the final run measures that with 10 trials per model.
-- [ ] Final run: 10 trials per model on all five tasks, with the count fixed in advance. Each task gets 5 per model before any gets 10. The aim is 3 to 7 passes out of 10; a task that turns out easier or harder is reported that way.
-- [ ] `FAILURES.md` for each task, results in the README and `docs/results.md`.
-- [ ] A walkthrough with diagrams.
+- [x] Final run: 10 trials per model on all five tasks, with the count fixed in advance. Each task gets 5 per model before any gets 10. The aim is 3 to 7 passes out of 10; a task that turns out easier or harder is reported that way.
+  - Done December 22: Sonnet 5.6 passed 48 of 50 and Opus 5.6 passed 50 of 50. The aim was missed: the tasks are easier than planned. See [results.md](results.md).
+- [x] `FAILURES.md` for each task, results in the README and `docs/results.md`.
+- [x] A walkthrough with diagrams (a private document for Amin).
 
 The original plan for 25 tasks follows. Work through its stages in order and tick boxes as they're done. Results come first, because real numbers matter more than more tasks.
 
