@@ -72,8 +72,8 @@ Each trial's `changes.diff` was applied to a fresh `workspace/` and its function
 
 ### Trials missing from `run-results`
 
-- **10 finished trials were never published.** Actions run `50374580062` (request commit `711cec9`, December 18) completed 5 Sonnet and 5 Opus trials, but GitHub didn't start its publish job because of a billing or spending-limit problem on the account. The job logs show Sonnet 2/5 and Opus 2/5, every failure at score 0.95; the failed check's name and the transcripts haven't been read. The uploads are kept until March 18, 2027 and can be recovered with `republish-request.toml`, without running any agent.
-- **3 later requests never ran**, for the same billing reason (`3c1ed2b`, `b1c7f07`, `6ec6087`).
+- **10 finished trials were never published.** Actions run `50374580062` (request commit `711cec9`, December 18) completed 5 Sonnet and 5 Opus trials, but GitHub didn't start its publish job because of a GitHub Actions account limit. The job logs show Sonnet 2/5 and Opus 2/5, every failure at score 0.95; the failed check's name and the transcripts haven't been read. The uploads are kept until March 18, 2027 and can be recovered with `republish-request.toml`, without running any agent.
+- **3 later requests never ran**, for the same reason (`3c1ed2b`, `b1c7f07`, `6ec6087`).
 - **7 Opus trials in `20261217-231307` never started.** The agent image failed to build (the step that installs Node.js and the agent CLIs), so these are infrastructure failures, not model failures. The logs don't say which command in that step failed.
 
 ## Stage 1: 20 trials
