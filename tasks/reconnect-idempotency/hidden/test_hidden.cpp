@@ -446,7 +446,8 @@ void forgetting_while_waiting() {
   r.server->tick();
   require(r.server->sessions() == 0, "a session without a connection or a command must be forgotten, also while the journal is slow");
   r.hello(2, 7);
-  r.journal.safe();
+  // The server may have added a record when it forgot the session.
+  r.journal.safe(r.journal.waiting.size() - 1);
   r.expect_sent("", "memory number 1 is safe, but the session has number 2 now, which isn't");
   r.journal.safe();
   r.expect_sent("2:Welcome(2)", "memory number 2 is safe");
