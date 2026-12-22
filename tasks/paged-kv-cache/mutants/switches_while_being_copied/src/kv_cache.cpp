@@ -184,6 +184,7 @@ void KvCache::cache_last_block(Sequence& s) {
     let_go(own);
     return;
   }
+  if (b.kept_out) return;
   b.cached = true;
   b.prefix = s.tokens;
   cache_.emplace(hash, own);

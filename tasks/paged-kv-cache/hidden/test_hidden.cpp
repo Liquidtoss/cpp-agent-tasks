@@ -828,8 +828,9 @@ void random_operations(std::uint64_t buckets, unsigned salt) {
         for (std::size_t i = 0; (i + 1) * per_block <= tokens.size(); ++i) {
           const Tokens prefix(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>((i + 1) * per_block));
           if (!r.cache.is_cached(blocks[i])) {
-            // Only right if it was filled while an unfinished copy needed it.
-            if (!kept_out.contains(blocks[i]) || r.store.touched.contains(blocks[i])) {
+            // Only right if it was filled while an unfinished copy needed it,
+            // now or before in the same use of the block.
+            if (!kept_out.contains(blocks[i])) {
               require(r.store.busy(blocks[i]), at + ": a full block isn't in the prefix cache");
               kept_out.insert(blocks[i]);
             }
@@ -838,6 +839,10 @@ void random_operations(std::uint64_t buckets, unsigned salt) {
           const auto [known, added] = content.emplace(blocks[i], prefix);
           require(added || known->second == prefix, at + ": a block is shared by two different prefixes");
         }
+      }
+      for (BlockId b = 0; b < total; ++b) {
+        // Free or held, so it was taken anew if it is used again.
+        if (!in_use.contains(b)) kept_out.erase(b);
       }
       std::set<Tokens> different;
       for (const auto& [b, prefix] : content) {
