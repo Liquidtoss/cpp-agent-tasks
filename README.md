@@ -36,6 +36,10 @@ CI runs this on every push, on the runner and inside each task's Docker image.
 | Task | What the agent must do | Checks | Mutants |
 |---|---|---|---|
 | [`arbiter-stuck-owner`](tasks/arbiter-stuck-owner) | Make a shared-lift arbiter grant in claim order, add leases with heartbeats, recover from a stacker that dies holding the lift, and reject stale releases, without touching callers owned by other teams | 21 | 9 |
+| [`event-bus-reentrancy`](tasks/event-bus-reentrancy) | Make an event bus safe when handlers unsubscribe, subscribe, publish or destroy the bus while it is publishing, without a heap allocation per publish | 21 | 10 |
+| [`reconnect-idempotency`](tasks/reconnect-idempotency) | Make both ends of a command link safe across broken connections, so that no command runs twice and every command ends exactly once | 26 | 17 |
+| [`crash-safe-config`](tasks/crash-safe-config) | Migrate a configuration file, with backup and rollback, so that a power failure or disk error at any step never loses it | 20 | 15 |
+| [`paged-kv-cache`](tasks/paged-kv-cache) | Share the blocks of an LLM KV cache between sequences: copy on write, a prefix cache that survives hash collisions, exact eviction, and calls that succeed or change nothing | 24 | 13 |
 
 ## Running
 
@@ -62,12 +66,13 @@ ThreadSanitizer needs `sudo sysctl vm.mmap_rnd_bits=28` on recent Linux kernels.
 
 ## Status
 
-Early. The harness and the first task are in place, and the first task's grader passes QA. Agent runs, failure analysis and more tasks are next; the full roadmap is in [docs/plan.md](docs/plan.md):
+Five tasks, one from each of five areas: concurrency, memory lifetime, protocols, durability and inference serving. The roadmap is in [docs/plan.md](docs/plan.md):
 
 - [x] Task format, Python harness and grader QA
 - [x] Task 1: lift arbiter with stuck-owner recovery
-- [ ] First agent runs (Claude Code, Codex), 10 or more trials each, and failure analysis
-- [ ] Tasks on memory lifetime, protocols and inference serving
+- [x] First agent runs on task 1 (Claude Code) and failure analysis
+- [x] Tasks on memory lifetime, protocols, durability and inference serving
+- [ ] Claude Code runs on all five tasks, 10 trials per model, and failure analysis
 - [ ] A held-out private set, so published tasks leaking into training data don't end the evaluation
 
 ## License
