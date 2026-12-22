@@ -1,10 +1,22 @@
 # Plan
 
-The roadmap for cpp-agent-tasks: a benchmark of 25 take-home-sized C++ systems tasks for coding agents, with hidden graders, grader QA, agent runs, failure analysis and a held-out set. Work through the stages in order and tick boxes as they're done. Results come first, because real numbers matter more than more tasks.
+The roadmap for cpp-agent-tasks: a benchmark of take-home-sized C++ systems tasks for coding agents, with hidden graders, grader QA, agent runs, failure analysis and a held-out set.
+
+## Current scope: five tasks (approved by Amin, December 22, 2026)
+
+Five tasks, one per area, run with Claude models only. This comes before the stages below, and tasks 6 to 25, Codex, rubric grading and the held-out set wait.
+
+- [x] Four new tasks: `event-bus-reentrancy`, `reconnect-idempotency`, `crash-safe-config` and `paged-kv-cache`. `arbiter-stuck-owner` stays as it is.
+- [ ] Pilot: 2 trials per model (Sonnet 5.6, Opus 5.6) on each new task. Not counted in the results. Fix task flaws. A new task that every pilot trial passes gets one round of hardening and a second pilot.
+- [ ] Final run: 10 trials per model on all five tasks, with the count fixed in advance. Each task gets 5 per model before any gets 10. The aim is 3 to 7 passes out of 10; a task that turns out easier or harder is reported that way.
+- [ ] `FAILURES.md` for each task, results in the README and `docs/results.md`.
+- [ ] A walkthrough with diagrams.
+
+The original plan for 25 tasks follows. Work through its stages in order and tick boxes as they're done. Results come first, because real numbers matter more than more tasks.
 
 ## Budget and safety rules
 
-- Ask Amin before: making the repo public; spending more than $20 of API credit in one stage; changing a task's checks after its results are recorded; deleting anything.
+- Ask Amin before: spending more than $20 of API credit in one stage; changing a task's checks after its results are recorded; deleting anything.
 - Agent runs: always pass `--max-budget-usd` (Claude Code). Start with `--trials 2` to shake out problems, then run 10.
 - Credentials come from `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` (Claude Code) and `OPENAI_API_KEY` (Codex) in the environment. Never write them to files, logs or commits. Subscription runs count against Amin's plan's usage limits.
 
@@ -56,7 +68,7 @@ Write each task per `docs/writing-tasks.md`:
 Build one task from each area first, so the harness meets each kind of task early. The names are working titles.
 
 Memory lifetime
-- [ ] `callback-registry-uaf`: an event bus whose handlers can unregister themselves or others during dispatch. Fix the use-after-free and iterator invalidation without changing the public API.
+- [x] `callback-registry-uaf` (built as `event-bus-reentrancy`): an event bus whose handlers can unregister themselves or others during dispatch. Fix the use-after-free and iterator invalidation without changing the public API.
 - [ ] `lru-handle-stability`: add TTL eviction and resizing to an LRU cache while handles already given to callers stay valid.
 - [ ] `log-pipeline-lifetimes`: an asynchronous log pipeline that passes `std::string_view` across threads. Make it safe while keeping an allocation budget the grader measures.
 - [ ] `plugin-ownership`: move a plugin loader from raw pointers to clear ownership with correct shutdown order. Callers owned by other teams stay unchanged.
@@ -76,12 +88,12 @@ Protocols
 - [ ] `framing-parser`: a length-prefixed framing parser that handles partial reads, coalesced frames and malformed lengths. Hidden tests are generated fuzz cases.
 - [ ] `host-state-machine`: a host communication state machine with timeouts, retries and duplicate messages.
 - [ ] `ambiguous-handshake`: a handshake spec with a deliberate gap. Graded on the code and, through the rubric, on whether the agent flags the gap instead of deciding silently.
-- [ ] `reconnect-idempotency`: reconnect with backoff, where commands stay idempotent across reconnects (request ids and a dedupe window).
-- [ ] `config-migration`: migrate a versioned config file from v1 to v3, keeping unknown fields and allowing rollback.
+- [x] `reconnect-idempotency`: reconnect with backoff, where commands stay idempotent across reconnects (request ids and a dedupe window).
+- [x] `config-migration` (built as `crash-safe-config`): migrate a versioned config file from v1 to v3, keeping unknown fields and allowing rollback.
 
 Inference serving
 - [ ] `continuous-batching`: a scheduler for a toy decode loop that must meet latency targets and a throughput floor, fairly across requests.
-- [ ] `paged-kv-cache`: a block allocator for a KV cache with copy-on-write prefix sharing, eviction and fragmentation limits.
+- [x] `paged-kv-cache`: a block allocator for a KV cache with copy-on-write prefix sharing, eviction and fragmentation limits.
 - [ ] `streaming-backpressure`: a token-streaming server with backpressure for slow clients, cancellation and bounded memory.
 - [ ] `speculative-verify`: a CPU speculative-decoding verifier that accepts or rejects draft tokens so the output matches the target model's distribution exactly (fixed seed, statistical check).
 - [ ] `prefix-cache`: a radix-tree prefix cache with LRU eviction under a memory budget and concurrent lookups.

@@ -1,0 +1,25 @@
+cmake_minimum_required(VERSION 3.20)
+project(kv_cache CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(KV_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+if(KV_SANITIZE)
+  add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=address,undefined)
+endif()
+
+add_library(kv src/kv_cache.cpp)
+target_include_directories(kv PUBLIC include)
+target_compile_options(kv PRIVATE -Wall -Wextra)
+
+enable_testing()
+file(GLOB KV_TESTS CONFIGURE_DEPENDS tests/*.cpp)
+foreach(test_src ${KV_TESTS})
+  get_filename_component(test_name ${test_src} NAME_WE)
+  add_executable(${test_name} ${test_src})
+  target_link_libraries(${test_name} PRIVATE kv)
+  add_test(NAME ${test_name} COMMAND ${test_name})
+endforeach()

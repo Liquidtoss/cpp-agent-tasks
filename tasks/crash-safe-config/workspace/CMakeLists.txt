@@ -1,0 +1,25 @@
+cmake_minimum_required(VERSION 3.20)
+project(machine_config CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(CFG_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+if(CFG_SANITIZE)
+  add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=address,undefined)
+endif()
+
+add_library(cfg src/config_store.cpp)
+target_include_directories(cfg PUBLIC include)
+target_compile_options(cfg PRIVATE -Wall -Wextra)
+
+enable_testing()
+file(GLOB CFG_TESTS CONFIGURE_DEPENDS tests/*.cpp)
+foreach(test_src ${CFG_TESTS})
+  get_filename_component(test_name ${test_src} NAME_WE)
+  add_executable(${test_name} ${test_src})
+  target_link_libraries(${test_name} PRIVATE cfg)
+  add_test(NAME ${test_name} COMMAND ${test_name})
+endforeach()

@@ -1,0 +1,25 @@
+cmake_minimum_required(VERSION 3.20)
+project(host_link CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(LINK_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+if(LINK_SANITIZE)
+  add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=address,undefined)
+endif()
+
+add_library(hostlink src/command_client.cpp src/command_server.cpp)
+target_include_directories(hostlink PUBLIC include)
+target_compile_options(hostlink PRIVATE -Wall -Wextra)
+
+enable_testing()
+file(GLOB LINK_TESTS CONFIGURE_DEPENDS tests/*.cpp)
+foreach(test_src ${LINK_TESTS})
+  get_filename_component(test_name ${test_src} NAME_WE)
+  add_executable(${test_name} ${test_src})
+  target_link_libraries(${test_name} PRIVATE hostlink)
+  add_test(NAME ${test_name} COMMAND ${test_name})
+endforeach()

@@ -5,10 +5,31 @@ on:
   pull_request:
 
 jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    outputs:
+      tasks: ${{ steps.tasks.outputs.tasks }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Harness unit tests
+        run: python -m unittest discover -s tests -t . -v
+      - id: tasks
+        name: List the tasks
+        run: |
+          echo "tasks=$(python -c 'import json; from harness.task import all_tasks; print(json.dumps([t.id for t in all_tasks()]))')" >> "$GITHUB_OUTPUT"
+
   validate:
     # Grader QA on the runner itself: every task's reference must pass on
-    # repeated runs, and its starter and mutants must fail.
+    # repeated runs, and its starter and mutants must fail. One job per task.
+    needs: tests
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        task: ${{ fromJSON(needs.tests.outputs.tasks) }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -19,14 +40,17 @@ jobs:
         run: sudo sysctl vm.mmap_rnd_bits=28
       - name: Toolchain
         run: g++ --version | head -1 && clang++ --version | head -1
-      - name: Harness unit tests
-        run: python -m unittest discover -s tests -t . -v
-      - name: Validate graders (local backend)
-        run: python -m harness validate --runs 3 --backend local
+      - name: Validate the grader (local backend)
+        run: python -m harness validate ${{ matrix.task }} --runs 3 --backend local
 
   validate-docker:
     # The same grader QA inside each task's Docker image, as agent runs use it.
+    needs: tests
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        task: ${{ fromJSON(needs.tests.outputs.tasks) }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -34,8 +58,8 @@ jobs:
           python-version: "3.12"
       - name: Allow ThreadSanitizer on this kernel
         run: sudo sysctl vm.mmap_rnd_bits=28
-      - name: Validate graders (docker backend)
-        run: python -m harness validate --runs 1 --backend docker
+      - name: Validate the grader (docker backend)
+        run: python -m harness validate ${{ matrix.task }} --runs 1 --backend docker
       - name: Agent image builds and both CLIs run as a non-root user
         run: |
           image=$(python -c 'from harness.backends import DockerBackend; from harness.task import all_tasks; print(DockerBackend()._image(all_tasks()[0], agents=True))')
