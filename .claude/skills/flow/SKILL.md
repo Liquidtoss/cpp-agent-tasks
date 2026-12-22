@@ -1,6 +1,6 @@
 ---
 name: flow
-description: The plan, build, test, review and ship cycle for this repository. Use when asked to plan, build, change, fix or optimize a task, the harness or the workflows, or for /flow.
+description: The lighter, cheaper alternative to autopilot. One agent plans, builds, tests, reviews and ships. Use for a small change, when usage is tight, or for /flow.
 argument-hint: "What to plan or build, or a ticket path"
 ---
 

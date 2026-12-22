@@ -29,7 +29,7 @@ Rules for any coding agent (Claude Code, Codex) that builds or changes tasks or 
 
 ## Agent skills
 
-- Plan, build, test, review and ship with the `flow` skill (`.claude/skills/flow/SKILL.md`).
+- Drive substantial changes with the `autopilot` skill (`.claude/skills/autopilot/SKILL.md`). Use `flow` for small ones, or when the user asks for the cheaper route.
 - Specs and tickets are Markdown files in `.scratch/`. See `docs/agents/issue-tracker.md`.
 - Glossary and decision records: see `docs/agents/domain.md`.
 - Sources and local changes: `.claude/skills/SOURCES.md`.
