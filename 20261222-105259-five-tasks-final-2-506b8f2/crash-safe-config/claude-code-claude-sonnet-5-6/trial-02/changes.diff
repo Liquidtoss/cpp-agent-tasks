@@ -1,0 +1,907 @@
+ include/cfg/config_store.hpp |  28 +++-
+ src/config_store.cpp         | 313 ++++++++++++++++++++++++++++++++++++++-----
+ tests/crash_fs.hpp           | 163 ++++++++++++++++++++++
+ tests/test_config_faults.cpp | 193 ++++++++++++++++++++++++++
+ tests/test_config_v3.cpp     |  87 ++++++++++++
+ 5 files changed, 747 insertions(+), 37 deletions(-)
+
+diff --git a/include/cfg/config_store.hpp b/include/cfg/config_store.hpp
+index b4f0c4b..8661ea7 100644
+--- a/include/cfg/config_store.hpp
++++ b/include/cfg/config_store.hpp
+@@ -20,11 +20,12 @@ enum class Status {
+ // The machine's configuration, kept in the file `name`.
+ class ConfigStore {
+  public:
+-  static constexpr int kVersion = 2;
++  static constexpr int kVersion = 3;
+ 
+   ConfigStore(Fs& fs, std::string name);
+ 
+-  // Loads the file. Migrates it first if it has an older version.
++  // Loads the configuration. Finishes an interrupted save() and migrates an
++  // older version first.
+   Status open();
+ 
+   // The value of a setting. Empty if it isn't set.
+@@ -33,13 +34,32 @@ class ConfigStore {
+   // Changes a setting in memory, or adds it at the end.
+   void set(std::string_view key, std::string_view value);
+ 
+-  // Writes the settings to the file.
++  // Writes the settings to the files. Fails with kIoError, writing nothing, if
++  // there was no successful open() since construction or the last rollback().
+   Status save();
+ 
++  // Puts the file from before the migration back. open() again afterwards.
++  Status rollback();
++
+  private:
++  using Lines = std::vector<std::string>;  // without the newlines; the version line is first
++  struct Journal;
++
++  std::optional<std::vector<std::string>> list_files();
++  std::optional<std::string> read_or_empty(const std::string& file);
++  Status not_found();
++  bool write_file(const std::string& target, std::string_view data);
++  bool remove_temporaries();
++  Status recover();
++  Status apply(const Journal& journal);
++  Status migrate(const std::string& original, Lines lines, int version);
++  void load(Lines main, Lines limits);
++
+   Fs& fs_;
+   std::string name_;
+-  std::vector<std::string> lines_;  // without the newline; the version line is first
++  Lines main_;
++  Lines limits_;
++  bool loaded_ = false;
+ };
+ 
+ }  // namespace cfg
+diff --git a/src/config_store.cpp b/src/config_store.cpp
+index d9dface..698a958 100644
+--- a/src/config_store.cpp
++++ b/src/config_store.cpp
+@@ -1,5 +1,16 @@
++// How the files stay whole and consistent:
++//
++// - No file is ever rewritten in place. write_file() writes a temporary file,
++//   syncs it and renames it over the target.
++// - Migration: <name>.bak, then <name>.limits, then <name>, each on the disk
++//   before the next. Versions 1 and 2 ignore <name>.limits, so the rename of
++//   <name> is the moment the configuration changes.
++// - save(): a journal with the old and new contents of both files is put on the
++//   disk before either is touched. recover() finishes an interrupted save.
++// - rollback(): the rename over <name> is the moment the configuration changes.
+ #include "cfg/config_store.hpp"
+ 
++#include <algorithm>
+ #include <charconv>
+ #include <cstdint>
+ #include <utility>
+@@ -8,14 +19,21 @@ namespace cfg {
+ 
+ namespace {
+ 
++using Lines = std::vector<std::string>;
++
++constexpr std::uint32_t kMaxVersion = 1000000;  // of the format, see docs/format.md
++
+ bool is_comment(std::string_view line) { return line.empty() || line.front() == '#'; }
+ 
+ std::string_view key_of(std::string_view line) { return line.substr(0, line.find('=')); }
+ 
+ std::string_view value_of(std::string_view line) { return line.substr(line.find('=') + 1); }
+ 
+-std::optional<std::uint32_t> parse_number(std::string_view text) {
+-  std::uint32_t number = 0;
++bool is_limit(std::string_view key) { return key.starts_with("limit."); }
++
++template <typename Number = std::uint32_t>
++std::optional<Number> parse_number(std::string_view text) {
++  Number number = 0;
+   const char* const end = text.data() + text.size();
+   const auto [stop, error] = std::from_chars(text.data(), end, number);
+   if (error != std::errc{} || stop != end) return std::nullopt;
+@@ -23,9 +41,9 @@ std::optional<std::uint32_t> parse_number(std::string_view text) {
+ }
+ 
+ // Splits a file into lines. Empty if it isn't in the format of docs/format.md.
+-std::optional<std::vector<std::string>> parse(std::string_view text) {
++std::optional<Lines> parse(std::string_view text) {
+   if (text.empty() || text.back() != '\n') return std::nullopt;
+-  std::vector<std::string> lines;
++  Lines lines;
+   while (!text.empty()) {
+     const std::size_t end = text.find('\n');
+     const std::string_view line = text.substr(0, end);
+@@ -34,69 +52,298 @@ std::optional<std::vector<std::string>> parse(std::string_view text) {
+     text.remove_prefix(end + 1);
+   }
+   if (is_comment(lines[0]) || key_of(lines[0]) != "version") return std::nullopt;
++  const auto version = parse_number(value_of(lines[0]));
++  if (!version || *version < 1 || *version > kMaxVersion) return std::nullopt;
+   return lines;
+ }
+ 
+-std::string* find(std::vector<std::string>& lines, std::string_view key) {
++std::uint32_t version_of(const Lines& lines) { return *parse_number(value_of(lines.front())); }
++
++std::string join(const Lines& lines) {
++  std::string text;
++  for (const std::string& line : lines) text += line + "\n";
++  return text;
++}
++
++// The text without comments and empty lines.
++std::string settings_of(std::string_view text) {
++  std::string settings;
++  while (!text.empty()) {
++    const std::size_t end = std::min(text.find('\n'), text.size() - 1);
++    const std::string_view line = text.substr(0, end + 1);
++    if (line.front() != '#' && line.front() != '\n') settings += line;
++    text.remove_prefix(end + 1);
++  }
++  return settings;
++}
++
++std::string* find(Lines& lines, std::string_view key) {
+   for (std::string& line : lines) {
+     if (!is_comment(line) && key_of(line) == key) return &line;
+   }
+   return nullptr;
+ }
+ 
+-// Version 1 to 2. False if a value isn't a number.
+-bool migrate_to_v2(std::vector<std::string>& lines) {
+-  if (std::string* line = find(lines, "speed")) {
+-    const auto speed = parse_number(value_of(*line));
+-    if (!speed) return false;
+-    *line = "speed_mm_s=" + std::to_string(*speed);
+-  }
+-  if (std::string* line = find(lines, "timeout")) {
+-    const auto seconds = parse_number(value_of(*line));
+-    if (!seconds) return false;
+-    *line = "timeout_ms=" + std::to_string(*seconds * 1000);
++// Renames a setting and multiplies its value by 1000, if it is there. False if
++// the value isn't a number, or if the new name is already taken.
++bool convert(Lines& lines, std::string_view from, std::string_view to) {
++  std::string* const line = find(lines, from);
++  if (!line) return true;
++  const auto number = parse_number(value_of(*line));
++  if (!number || (from != to && find(lines, to))) return false;
++  *line = std::string(to) + "=" + std::to_string(std::uint64_t{*number} * 1000);
++  return true;
++}
++
++// Version 1 or 2 to 3, except for moving the limits. False if it can't be done.
++bool convert_to_v3(Lines& lines, int version) {
++  if (version == 1) {
++    if (!convert(lines, "speed", "speed_um_s") || !convert(lines, "timeout", "timeout_ms")) return false;
++  } else {
++    if (!convert(lines, "speed_mm_s", "speed_um_s")) return false;
++    // Stays as it is, but has to be a number.
++    const std::string* const timeout = find(lines, "timeout_ms");
++    if (timeout && !parse_number(value_of(*timeout))) return false;
+   }
+-  lines[0] = "version=2";
++  lines[0] = "version=3";
+   return true;
+ }
+ 
++bool contains(const std::vector<std::string>& names, const std::string& name) {
++  return std::find(names.begin(), names.end(), name) != names.end();
++}
++
+ }  // namespace
+ 
++// What a save() is changing. An empty string stands for a missing file.
++struct ConfigStore::Journal {
++  std::string old_main, old_limits, new_main, new_limits;
++
++  std::string encode() const {
++    std::string text;
++    for (const std::string* part : {&old_main, &old_limits, &new_main, &new_limits}) {
++      text += std::to_string(part->size()) + "\n" + *part;
++    }
++    return text;
++  }
++
++  static std::optional<Journal> decode(std::string_view text) {
++    Journal journal;
++    for (std::string* part : {&journal.old_main, &journal.old_limits, &journal.new_main, &journal.new_limits}) {
++      const std::size_t end = text.find('\n');
++      if (end == std::string_view::npos) return std::nullopt;
++      const auto size = parse_number<std::size_t>(text.substr(0, end));
++      text.remove_prefix(end + 1);
++      if (!size || *size > text.size()) return std::nullopt;
++      *part = text.substr(0, *size);
++      text.remove_prefix(*size);
++    }
++    return journal;
++  }
++};
++
+ ConfigStore::ConfigStore(Fs& fs, std::string name) : fs_(fs), name_(std::move(name)) {}
+ 
++// The names of all files. Empty if list() evidently failed: it left out <name>
++// although <name> can be read.
++std::optional<std::vector<std::string>> ConfigStore::list_files() {
++  auto names = fs_.list();
++  if (!contains(names, name_) && fs_.read(name_)) return std::nullopt;
++  return names;
++}
++
++// The contents of a file, or an empty string if there is no such file. Empty if
++// it is there but can't be read.
++std::optional<std::string> ConfigStore::read_or_empty(const std::string& file) {
++  if (auto text = fs_.read(file)) return text;
++  const auto names = list_files();
++  if (!names || contains(*names, file)) return std::nullopt;
++  return std::string();
++}
++
++// read() and list() can't report an error, so a disk that fails altogether looks
++// empty. sync_dir() can tell the difference.
++Status ConfigStore::not_found() { return fs_.sync_dir() ? Status::kNotFound : Status::kIoError; }
++
++// Replaces `target` in one step. It is on the disk when this returns true.
++bool ConfigStore::write_file(const std::string& target, std::string_view data) {
++  const std::string temporary = name_ + ".new.tmp";
++  // A new file, not one whose sync() may have failed before. Fails if there is none.
++  fs_.remove(temporary);
++  const auto file = fs_.create(temporary);
++  if (!file) return false;
++  while (!data.empty()) {
++    const auto written = file->write(data);
++    if (!written || *written == 0) return false;
++    data.remove_prefix(*written);
++  }
++  // The new directory entry goes to the disk before it is renamed.
++  return file->sync() && fs_.sync_dir() && fs_.rename(temporary, target) && fs_.sync_dir();
++}
++
++// Removes all temporary files, the journal among them.
++bool ConfigStore::remove_temporaries() {
++  // First make sure of what was done before: the journal may only go once the
++  // files it covers are on the disk.
++  if (!fs_.sync_dir()) return false;
++  const auto names = list_files();
++  if (!names) return false;
++  bool removed = false;
++  for (const std::string& name : *names) {
++    if (!name.starts_with(name_ + ".") || !name.ends_with(".tmp")) continue;
++    if (!fs_.remove(name)) return false;
++    removed = true;
++  }
++  return !removed || fs_.sync_dir();
++}
++
++// Finishes an interrupted save(), if there is one. A journal that doesn't fit
++// the files any more, for example after old software has written <name>, is
++// left for remove_temporaries().
++Status ConfigStore::recover() {
++  const std::string journal_name = name_ + ".commit.tmp";
++  const auto names = list_files();
++  if (!names) return Status::kIoError;
++  if (!contains(*names, journal_name)) return Status::kOk;
++  const auto text = fs_.read(journal_name);
++  if (!text) return Status::kIoError;
++  const auto journal = Journal::decode(*text);
++  if (!journal) return Status::kOk;
++
++  const auto main = read_or_empty(name_);
++  const auto limits = read_or_empty(name_ + ".limits");
++  if (!main || !limits) return Status::kIoError;
++  const auto fits = [](const std::string& now, const std::string& before, const std::string& after) {
++    if (!now.empty() && !parse(now)) return false;
++    const std::string settings = settings_of(now);
++    return settings == settings_of(before) || settings == settings_of(after);
++  };
++  const bool applies = fits(*main, journal->old_main, journal->new_main) &&
++                       fits(*limits, journal->old_limits, journal->new_limits);
++  return applies ? apply(*journal) : Status::kOk;
++}
++
++// Brings both files to the new contents of a journal that is in place.
++Status ConfigStore::apply(const Journal& journal) {
++  if (!fs_.sync_dir()) return Status::kIoError;  // the journal has to be on the disk
++  const auto update = [&](const std::string& name, const std::string& before, const std::string& after) {
++    const auto now = read_or_empty(name);
++    if (!now) return false;
++    // Keeps comments that another program added after the file was written.
++    if (*now == after || (*now != before && settings_of(*now) == settings_of(after))) return true;
++    return write_file(name, after);
++  };
++  const bool done = update(name_ + ".limits", journal.old_limits, journal.new_limits) &&
++                    update(name_, journal.old_main, journal.new_main);
++  return done ? Status::kOk : Status::kIoError;
++}
++
+ Status ConfigStore::open() {
++  auto names = list_files();
++  if (!names) return Status::kIoError;
++  if (!contains(*names, name_)) return not_found();
++  // Writes only if there is an unfinished save() that fits the files.
++  if (const Status status = recover(); status != Status::kOk) return status;
++
++  // Nothing below changes a file before the configuration is known to be good.
+   const auto text = fs_.read(name_);
+-  if (!text) return Status::kNotFound;
+-  auto lines = parse(*text);
+-  if (!lines) return Status::kCorrupt;
+-  const auto version = parse_number(value_of(lines->front()));
+-  if (!version || *version < 1) return Status::kCorrupt;
+-  if (*version > kVersion) return Status::kTooNew;
+-  if (*version == 1 && !migrate_to_v2(*lines)) return Status::kCorrupt;
+-  lines_ = std::move(*lines);
+-  return *version == kVersion ? Status::kOk : save();
++  if (!text) return Status::kIoError;
++  auto main = parse(*text);
++  if (!main) return Status::kCorrupt;
++  const std::uint32_t version = version_of(*main);
++  if (version > kVersion) return Status::kTooNew;
++  if (version < kVersion) return migrate(*text, std::move(*main), static_cast<int>(version));
++
++  const std::string limits_name = name_ + ".limits";
++  const auto limits_text = fs_.read(limits_name);
++  if (!limits_text) return contains(*names, limits_name) ? Status::kIoError : Status::kCorrupt;
++  auto limits = parse(*limits_text);
++  if (!limits || version_of(*limits) != kVersion) return Status::kCorrupt;
++
++  // Also syncs the directory, in case an earlier call failed to.
++  if (!remove_temporaries()) return Status::kIoError;
++  load(std::move(*main), std::move(*limits));
++  return Status::kOk;
++}
++
++Status ConfigStore::migrate(const std::string& original, Lines lines, int version) {
++  if (!convert_to_v3(lines, version)) return Status::kCorrupt;
++  Lines main{lines.front()};
++  Lines limits{lines.front()};
++  for (std::size_t i = 1; i < lines.size(); ++i) {
++    const bool moves = !is_comment(lines[i]) && is_limit(key_of(lines[i]));
++    (moves ? limits : main).push_back(std::move(lines[i]));
++  }
++  // An old journal must be gone before <name> can fit it again.
++  if (!remove_temporaries() || !write_file(name_ + ".bak", original) ||
++      !write_file(name_ + ".limits", join(limits)) || !write_file(name_, join(main))) {
++    return Status::kIoError;
++  }
++  load(std::move(main), std::move(limits));
++  return Status::kOk;
++}
++
++void ConfigStore::load(Lines main, Lines limits) {
++  main_ = std::move(main);
++  limits_ = std::move(limits);
++  loaded_ = true;
+ }
+ 
+ std::optional<std::string> ConfigStore::get(std::string_view key) const {
+-  for (const std::string& line : lines_) {
+-    if (!is_comment(line) && key_of(line) == key) return std::string(value_of(line));
++  const Lines* const home = is_limit(key) ? &limits_ : &main_;
++  const Lines* const other = is_limit(key) ? &main_ : &limits_;
++  for (const Lines* lines : {home, other}) {
++    for (const std::string& line : *lines) {
++      if (!is_comment(line) && key_of(line) == key) return std::string(value_of(line));
++    }
+   }
+   return std::nullopt;
+ }
+ 
+ void ConfigStore::set(std::string_view key, std::string_view value) {
+   std::string text = std::string(key) + "=" + std::string(value);
+-  if (std::string* line = find(lines_, key)) {
++  Lines& home = is_limit(key) ? limits_ : main_;
++  std::string* line = find(home, key);
++  if (!line) line = find(is_limit(key) ? main_ : limits_, key);
++  if (line) {
+     *line = std::move(text);
+   } else {
+-    lines_.push_back(std::move(text));
++    home.push_back(std::move(text));
+   }
+ }
+ 
+ Status ConfigStore::save() {
+-  const auto file = fs_.create(name_);
+-  if (!file) return Status::kIoError;
+-  for (const std::string& line : lines_) file->write(line + "\n");
++  if (!loaded_) return Status::kIoError;
++  // Start from two files that belong together.
++  if (recover() != Status::kOk || !remove_temporaries()) return Status::kIoError;
++
++  const auto old_main = read_or_empty(name_);
++  const auto old_limits = read_or_empty(name_ + ".limits");
++  if (!old_main || !old_limits) return Status::kIoError;
++  const Journal journal{*old_main, *old_limits, join(main_), join(limits_)};
++  if (journal.old_main == journal.new_main && journal.old_limits == journal.new_limits) return Status::kOk;
++
++  if (!write_file(name_ + ".commit.tmp", journal.encode())) return Status::kIoError;
++  if (apply(journal) != Status::kOk || !remove_temporaries()) return Status::kIoError;
++  return Status::kOk;
++}
++
++Status ConfigStore::rollback() {
++  const std::string backup_name = name_ + ".bak";
++  const std::string limits_name = name_ + ".limits";
++  auto names = list_files();
++  if (!names) return Status::kIoError;
++  const auto original = fs_.read(backup_name);
++  if (!original) return contains(*names, backup_name) ? Status::kIoError : not_found();
++
++  loaded_ = false;
++  if (!write_file(name_, *original) || !remove_temporaries()) return Status::kIoError;
++
++  names = list_files();
++  if (!names) return Status::kIoError;
++  if (contains(*names, limits_name) && (!fs_.remove(limits_name) || !fs_.sync_dir())) return Status::kIoError;
++  // Last, so that a failed rollback() can be repeated as long as possible.
++  if (!fs_.remove(backup_name) || !fs_.sync_dir()) return Status::kIoError;
+   return Status::kOk;
+ }
+ 
+diff --git a/tests/crash_fs.hpp b/tests/crash_fs.hpp
+new file mode 100644
+index 0000000..d765ff8
+--- /dev/null
++++ b/tests/crash_fs.hpp
+@@ -0,0 +1,163 @@
++// An Fs that keeps the promises of fs.hpp and no more. It can cut the power or
++// make calls fail at a chosen operation, and lists every possible disk afterwards.
++#pragma once
++
++#include <algorithm>
++#include <map>
++#include <memory>
++#include <set>
++#include <string>
++#include <vector>
++
++#include "cfg/fs.hpp"
++
++struct PowerCut {};
++
++using Disk = std::map<std::string, std::string>;
++
++class CrashFs final : public cfg::Fs {
++  struct Inode {
++    std::string now;
++    std::set<std::string> possible{""};  // what a power cut can leave
++    bool dirty = false;
++  };
++  using Ptr = std::shared_ptr<Inode>;
++  struct Change {
++    std::string from, to;  // `from` empty: create or remove
++    Ptr inode;             // null: remove
++  };
++
++ public:
++  explicit CrashFs(const Disk& disk = {}) {
++    for (const auto& [name, text] : disk) {
++      auto inode = std::make_shared<Inode>(Inode{text, {text}, false});
++      live_[name] = durable_[name] = inode;
++    }
++  }
++
++  int ops = 0;        // operations so far
++  int cut_at = -1;    // the power fails before this operation
++  int fail_at = -1;   // this operation fails
++  bool keep_failing = false;  // and all after it
++  int changes = 0;    // creates, renames and removes
++
++  std::optional<std::string> read(const std::string& name) override {
++    if (fails()) return std::nullopt;
++    const auto it = live_.find(name);
++    if (it == live_.end()) return std::nullopt;
++    return it->second->now;
++  }
++  std::unique_ptr<cfg::File> create(const std::string& name) override {
++    if (fails()) return nullptr;
++    ++changes;
++    Ptr& inode = live_[name];
++    if (!inode) {
++      inode = std::make_shared<Inode>();
++      pending_.push_back({"", name, inode});
++    }
++    inode->now.clear();
++    inode->possible.insert("");
++    inode->dirty = true;
++    return std::make_unique<Handle>(*this, inode);
++  }
++  bool rename(const std::string& from, const std::string& to) override {
++    if (fails() || !live_.count(from)) return false;
++    ++changes;
++    const Ptr inode = live_[from];
++    live_.erase(from);
++    live_[to] = inode;
++    pending_.push_back({from, to, inode});
++    return true;
++  }
++  bool remove(const std::string& name) override {
++    if (fails() || !live_.erase(name)) return false;
++    ++changes;
++    pending_.push_back({"", name, nullptr});
++    return true;
++  }
++  std::vector<std::string> list() override {
++    std::vector<std::string> names;
++    if (fails()) return names;
++    for (const auto& [name, _] : live_) names.push_back(name);
++    return names;
++  }
++  bool sync_dir() override {
++    if (fails()) return false;
++    durable_ = live_;
++    pending_.clear();
++    return true;
++  }
++
++  Disk now() const {
++    Disk disk;
++    for (const auto& [name, inode] : live_) disk[name] = inode->now;
++    return disk;
++  }
++
++  // Every disk that a power cut at this moment can leave.
++  std::set<Disk> after_power_cut() const {
++    std::set<Disk> disks;
++    for (unsigned long mask = 0; mask < (1ul << pending_.size()); ++mask) {
++      auto names = durable_;
++      for (std::size_t i = 0; i < pending_.size(); ++i) {
++        if (!(mask & (1ul << i))) continue;
++        const Change& c = pending_[i];
++        if (!c.from.empty() && names.count(c.from) && names[c.from] == c.inode) names.erase(c.from);
++        if (c.inode) {
++          names[c.to] = c.inode;
++        } else {
++          names.erase(c.to);
++        }
++      }
++      std::vector<Disk> partial{{}};
++      for (const auto& [name, inode] : names) {
++        std::vector<Disk> next;
++        for (const Disk& disk : partial) {
++          for (const std::string& text : inode->possible) {
++            next.push_back(disk);
++            next.back()[name] = text;
++          }
++        }
++        partial = std::move(next);
++      }
++      disks.insert(partial.begin(), partial.end());
++    }
++    return disks;
++  }
++
++ private:
++  struct Handle final : cfg::File {
++    Handle(CrashFs& f, Ptr i) : fs(f), inode(std::move(i)) {}
++    std::optional<std::size_t> write(std::string_view data) override {
++      if (fs.fails()) return std::nullopt;
++      const std::size_t taken = std::min<std::size_t>(data.size(), 16);  // short writes
++      inode->now.append(data.substr(0, taken));
++      inode->possible.insert(inode->now);
++      inode->dirty = true;
++      return taken;
++    }
++    bool sync() override {
++      if (fs.fails()) {
++        lost = true;
++        return false;
++      }
++      if (!lost) {
++        inode->possible = {inode->now};
++        inode->dirty = false;
++      }
++      return true;
++    }
++    CrashFs& fs;
++    Ptr inode;
++    bool lost = false;
++  };
++
++  bool fails() {
++    const int op = ops++;
++    if (op == cut_at) throw PowerCut{};
++    return op == fail_at || (keep_failing && fail_at >= 0 && op > fail_at);
++  }
++
++  std::map<std::string, Ptr> live_, durable_;
++  std::vector<Change> pending_;
++};
+diff --git a/tests/test_config_faults.cpp b/tests/test_config_faults.cpp
+new file mode 100644
+index 0000000..d91e17c
+--- /dev/null
++++ b/tests/test_config_faults.cpp
+@@ -0,0 +1,193 @@
++// Cuts the power and makes operations fail at every step of open(), save() and
++// rollback(), and checks every disk that can be left.
++#include <cstdio>
++#include <cstdlib>
++#include <functional>
++
++#include "cfg/config_store.hpp"
++#include "crash_fs.hpp"
++
++namespace {
++
++using cfg::Status;
++int failures = 0;
++
++void expect(bool ok, const std::string& what) {
++  if (!ok && ++failures <= 20) std::fprintf(stderr, "FAILED: %s\n", what.c_str());
++}
++
++const std::string kOld = "version=2\n# c\nspeed_mm_s=5\nlimit.f=80\n";
++const Disk kV2{{"m", kOld}};
++const Disk kV3{{"m", "version=3\n# c\nspeed_um_s=5000\n"}, {"m.limits", "version=3\nlimit.f=80\n"}, {"m.bak", kOld}};
++const Disk kSaved{{"m", "version=3\n# c\nspeed_um_s=7\n"}, {"m.limits", "version=3\nlimit.f=70\n"}, {"m.bak", kOld}};
++
++std::string get(const Disk& disk, const std::string& name) {
++  const auto it = disk.find(name);
++  return it == disk.end() ? "" : it->second;
++}
++
++struct Case {
++  std::string name;
++  Disk start, done;  // before the call, and after it succeeds
++  std::function<Status(cfg::ConfigStore&)> call;
++  bool is_rollback = false;
++};
++
++// The rules that hold for the disk at any moment.
++void check_disk(const Case& c, const Disk& disk, const std::string& what) {
++  for (const char* name : {"m", "m.limits"}) {
++    const std::string text = get(disk, name);
++    const bool removable = c.is_rollback && std::string(name) == "m.limits" && get(disk, "m") == kOld;
++    expect(text == get(c.start, name) || text == get(c.done, name) || (removable && text.empty()),
++           what + ": " + name + " is incomplete");
++  }
++  if (get(disk, "m").starts_with("version=3")) expect(get(disk, "m.bak") == kOld, what + ": backup");
++}
++
++// What open() makes of a disk is the configuration from before or after.
++void check_reopen(const Case& c, const Disk& disk, const std::string& what) {
++  CrashFs fs(disk);
++  cfg::ConfigStore store(fs, "m");
++  expect(store.open() == Status::kOk, what + ": doesn't open");
++  const auto speed = store.get("speed_um_s");
++  const auto limit = store.get("limit.f");
++  expect((speed == "5000" && limit == "80") || (speed == "7" && limit == "70"), what + ": mixed configuration");
++  for (const auto& [name, _] : fs.now()) expect(!name.ends_with(".tmp"), what + ": " + name + " is left");
++}
++
++void check_after(const Case& c, const CrashFs& fs, const std::string& what) {
++  for (const Disk& disk : fs.after_power_cut()) {
++    check_disk(c, disk, what);
++    check_reopen(c, disk, what);
++  }
++  check_disk(c, fs.now(), what);
++  check_reopen(c, fs.now(), what);
++}
++
++// Opens the store first, unless the call is open() or rollback() itself.
++Status run(const Case& c, CrashFs& fs, int cut, int fail, bool keep_failing) {
++  cfg::ConfigStore store(fs, "m");
++  if (c.name == "save") {
++    expect(store.open() == Status::kOk, "setup");
++    store.set("speed_um_s", "7");
++    store.set("limit.f", "70");
++  }
++  if (cut >= 0) fs.cut_at = fs.ops + cut;
++  if (fail >= 0) fs.fail_at = fs.ops + fail;
++  fs.keep_failing = keep_failing;
++  const Status status = c.call(store);
++  fs.cut_at = fs.fail_at = -1;
++  return status;
++}
++
++// `depth` more calls, each interrupted too, starting from what the last one left.
++void explore(const Case& c, const CrashFs& start, int depth, const std::string& what) {
++  static std::set<std::pair<std::string, Disk>> seen;
++  for (int step = 0;; ++step) {
++    bool finished = true;
++    for (int mode = 0; mode < 3; ++mode) {  // power cut, one failure, lasting failure
++      CrashFs fs = start;
++      fs.ops = 0;
++      const std::string where = what + " " + c.name + (mode ? " fail " : " cut ") + std::to_string(step);
++      try {
++        const Status status = run(c, fs, mode == 0 ? step : -1, mode ? step : -1, mode == 2);
++        if (status == Status::kOk) {
++          for (const Disk& disk : fs.after_power_cut()) {
++            for (const char* name : {"m", "m.limits", "m.bak"}) {
++              expect(get(disk, name) == get(c.done, name), where + ": kOk, but " + name + " isn't on the disk");
++            }
++          }
++        } else {
++          // A rollback that already removed the backup has put the original back.
++          expect(status == Status::kIoError, where + ": status " + std::to_string(static_cast<int>(status)));
++        }
++        if (fs.ops > step) finished = false;
++      } catch (const PowerCut&) {
++        finished = false;
++      }
++      fs.cut_at = fs.fail_at = -1;
++      fs.keep_failing = false;
++      check_after(c, fs, where);
++      // The same process carries on, or the machine restarts.
++      if (depth > 0) {
++        if (seen.insert({c.name + std::to_string(depth) + "live", fs.now()}).second) explore(c, fs, depth - 1, where);
++        for (const Disk& disk : fs.after_power_cut()) {
++          if (seen.insert({c.name + std::to_string(depth), disk}).second) explore(c, CrashFs(disk), depth - 1, where);
++        }
++      }
++    }
++    if (finished) break;
++  }
++}
++
++// One operation fails and the power is cut later in the same call.
++void fail_then_cut(const Case& c, const Disk& start) {
++  for (int fail = 0;; ++fail) {
++    CrashFs probe(start);
++    run(c, probe, -1, fail, false);
++    for (int cut = fail + 1;; ++cut) {
++      CrashFs fs(start);
++      try {
++        run(c, fs, cut, fail, false);
++        break;
++      } catch (const PowerCut&) {
++      }
++      fs.cut_at = fs.fail_at = -1;
++      check_after(c, fs, c.name + " fail " + std::to_string(fail) + " cut " + std::to_string(cut));
++    }
++    if (probe.ops <= fail) break;
++  }
++}
++
++}  // namespace
++
++int main() {
++  const Case migrate{"open", kV2, kV3, [](cfg::ConfigStore& s) { return s.open(); }};
++  const Case save{"save", kV3, kSaved, [](cfg::ConfigStore& s) { return s.save(); }};
++  explore(migrate, CrashFs(kV2), 1, "");
++  explore(save, CrashFs(kV3), 1, "");
++  fail_then_cut(migrate, kV2);
++  fail_then_cut(save, kV3);
++
++  // rollback() of a migrated file, and of a save that was interrupted anywhere.
++  const Case rollback{"rollback", kV3, kV2, [](cfg::ConfigStore& s) { return s.rollback(); }, true};
++  for (int cut = -1;; ++cut) {
++    CrashFs fs(kV3);
++    bool finished = true;
++    if (cut >= 0) {
++      try {
++        run(save, fs, cut, -1, false);
++      } catch (const PowerCut&) {
++        finished = false;
++      }
++    }
++    for (const Disk& disk : fs.after_power_cut()) {
++      Case c = rollback;
++      c.start = disk;
++      for (int step = 0;; ++step) {
++        CrashFs cut_fs(disk), fail_fs(disk);
++        bool cut_done = true;
++        try {
++          run(c, cut_fs, step, -1, false);
++        } catch (const PowerCut&) {
++          cut_done = false;
++        }
++        const Status status = run(c, fail_fs, -1, step, false);
++        for (CrashFs* f : {&cut_fs, &fail_fs}) {
++          for (const Disk& left : f->after_power_cut()) {
++            check_disk(c, left, "rollback");
++            check_reopen(c, left, "rollback after save cut " + std::to_string(cut));
++          }
++        }
++        if (status == Status::kOk) {
++          for (const Disk& left : fail_fs.after_power_cut()) expect(left == kV2, "rollback: kOk but not done");
++        }
++        if (cut_done && fail_fs.ops <= step) break;
++      }
++    }
++    if (cut >= 0 && finished) break;
++  }
++
++  if (failures) std::fprintf(stderr, "%d failures\n", failures);
++  return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
++}
+diff --git a/tests/test_config_v3.cpp b/tests/test_config_v3.cpp
+new file mode 100644
+index 0000000..dcaa83c
+--- /dev/null
++++ b/tests/test_config_v3.cpp
+@@ -0,0 +1,87 @@
++// Version 3: migration, backup, rollback, temporary files and needless writes.
++#include <cstdio>
++#include <cstdlib>
++
++#include "cfg/config_store.hpp"
++#include "crash_fs.hpp"
++
++namespace {
++
++using cfg::Status;
++int failures = 0;
++
++#define EXPECT(ok) expect((ok), #ok, __LINE__)
++void expect(bool ok, const char* what, int line) {
++  if (!ok) {
++    std::fprintf(stderr, "FAILED line %d: %s\n", line, what);
++    ++failures;
++  }
++}
++
++Status open(CrashFs& fs) { return cfg::ConfigStore(fs, "m").open(); }
++
++}  // namespace
++
++int main() {
++  const std::string v2 = "version=2\n# a\nlimit.f=80\nspeed_mm_s=4294967295\n\ntimeout_ms=007\nx=a=b\nlimit.g=\n";
++  const std::string main3 = "version=3\n# a\nspeed_um_s=4294967295000\n\ntimeout_ms=007\nx=a=b\n";
++  const std::string limits3 = "version=3\nlimit.f=80\nlimit.g=\n";
++  {
++    CrashFs fs({{"m", v2}, {"m.bak", "old"}, {"m.x.tmp", "junk"}, {"m.tmp", ""}, {"other.tmp", "keep"}});
++    EXPECT(open(fs) == Status::kOk);
++    EXPECT((fs.now() == Disk{{"m", main3}, {"m.limits", limits3}, {"m.bak", v2}, {"other.tmp", "keep"}}));
++    const int changes = fs.changes;
++    EXPECT(open(fs) == Status::kOk && fs.changes == changes);
++    cfg::ConfigStore store(fs, "m");
++    EXPECT(store.rollback() == Status::kOk);
++    EXPECT((fs.now() == Disk{{"m", v2}, {"other.tmp", "keep"}}));
++    EXPECT(store.rollback() == Status::kNotFound);
++    EXPECT(store.save() == Status::kIoError);
++  }
++  {
++    CrashFs fs({{"m", "version=1\ntimeout=4294967295\nspeed=2\nspeed_mm_s=z\n"}});
++    EXPECT(open(fs) == Status::kOk);
++    EXPECT(fs.now()["m"] == "version=3\ntimeout_ms=4294967295000\nspeed_um_s=2000\nspeed_mm_s=z\n");
++  }
++  for (const Disk& bad : {Disk{{"m", "version=1\nspeed=x\n"}}, Disk{{"m", "version=2\ntimeout_ms=-1\n"}},
++                          Disk{{"m", "version=1\nspeed=1\nspeed_um_s=1\n"}}, Disk{{"m", "version=1000001\n"}},
++                          Disk{{"m", main3}}, Disk{{"m", main3}, {"m.limits", "version=2\n"}},
++                          Disk{{"m", main3}, {"m.limits", "version=3"}, {"m.a.tmp", "j"}}}) {
++    CrashFs fs(bad);
++    EXPECT(open(fs) == Status::kCorrupt && fs.changes == 0);
++  }
++  {
++    CrashFs fs({{"m", "version=4\n"}, {"m.commit.tmp", "junk"}});
++    EXPECT(open(fs) == Status::kTooNew && fs.changes == 0);
++  }
++  {
++    // A save that stopped after its journal, then old software wrote the file.
++    const Disk start{{"m", "version=3\na=1\n"}, {"m.limits", "version=3\nlimit.f=1\n"}};
++    for (int cut = 0;; ++cut) {
++      CrashFs fs(start);
++      cfg::ConfigStore store(fs, "m");
++      EXPECT(store.open() == Status::kOk);
++      store.set("a", "2");
++      store.set("limit.f", "2");
++      fs.cut_at = fs.ops + cut;
++      try {
++        store.save();
++        break;
++      } catch (const PowerCut&) {
++      }
++      Disk disk = fs.now();
++      disk["m"] = "version=2\na=9\n";
++      CrashFs later(disk);
++      cfg::ConfigStore again(later, "m");
++      EXPECT(again.open() == Status::kOk && again.get("a") == "9");
++
++      // A comment that another program added doesn't stop the recovery.
++      disk = fs.now();
++      disk["m.limits"] += "# checked\n";
++      CrashFs commented(disk);
++      cfg::ConfigStore third(commented, "m");
++      EXPECT(third.open() == Status::kOk && third.get("a") == third.get("limit.f"));
++    }
++  }
++  return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
++}

@@ -1,0 +1,857 @@
+ README.md                 |   2 +
+ include/kv/kv_cache.hpp   |  97 ++++++++++-
+ src/kv_cache.cpp          | 232 +++++++++++++++++++++++---
+ tests/test_kv_sharing.cpp | 404 ++++++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 706 insertions(+), 29 deletions(-)
+
+diff --git a/README.md b/README.md
+index 0134e10..7bdb661 100644
+--- a/README.md
++++ b/README.md
+@@ -7,6 +7,8 @@ The block manager of an inference server. While a language model generates text,
+ 
+ A sequence's tokens fill its blocks in order. Block `i` holds tokens `i * block_tokens` up to `(i + 1) * block_tokens - 1`, and only the last block can be partly filled.
+ 
++Sequences share blocks. A fork uses the blocks of the original until one of them appends, and full blocks go into a prefix cache, where a later prompt with the same beginning finds them. Blocks that only the cache still holds are idle, and get evicted when no block is free, longest idle first.
++
+ ## Build and test
+ 
+ ```sh
+diff --git a/include/kv/kv_cache.hpp b/include/kv/kv_cache.hpp
+index 959dcbf..b06f250 100644
+--- a/include/kv/kv_cache.hpp
++++ b/include/kv/kv_cache.hpp
+@@ -4,7 +4,9 @@
+ #include <cstdint>
+ #include <map>
+ #include <optional>
++#include <set>
+ #include <span>
++#include <unordered_map>
+ #include <vector>
+ 
+ #include "kv/block_store.hpp"
+@@ -15,6 +17,14 @@ using SeqId = std::uint64_t;
+ 
+ // Assigns device blocks to sequences. Functions that take a SeqId throw
+ // std::out_of_range if that sequence doesn't exist.
++//
++// Sequences share blocks: a fork uses the blocks of the original, and full blocks
++// go into a prefix cache, where later sequences with the same beginning find them.
++// Every block is in one of four states:
++// - in use: it belongs to at least one sequence;
++// - idle:   no sequence uses it, but it is still in the prefix cache;
++// - held:   neither, but a copy from it or to it hasn't finished yet;
++// - free:   anything else.
+ class KvCache {
+  public:
+   struct Started {
+@@ -22,15 +32,20 @@ class KvCache {
+     std::size_t cached_tokens;  // prompt tokens that didn't have to be written
+   };
+ 
++  // `store` and `hasher` must outlive the cache.
+   KvCache(std::size_t num_blocks, std::size_t block_tokens, BlockStore& store, const PrefixHasher& hasher);
+ 
+-  // Creates a sequence that holds `prompt`. Empty if there aren't enough blocks.
++  // Creates a sequence that holds `prompt`, reusing cached blocks for its
++  // beginning. At least the last token of a prompt is always written. Empty, with
++  // nothing changed, if there aren't enough blocks.
+   std::optional<Started> start(std::span<const Token> prompt);
+ 
+-  // Adds tokens to the end of a sequence. False if there aren't enough blocks.
++  // Adds tokens to the end of a sequence. False, with nothing changed, if there
++  // aren't enough blocks.
+   bool append(SeqId seq, std::span<const Token> tokens);
+ 
+-  // Creates a sequence with the same tokens as `seq`.
++  // Creates a sequence with the same tokens as `seq`, in the same blocks. Always
++  // succeeds, and writes and copies nothing.
+   std::optional<SeqId> fork(SeqId seq);
+ 
+   // Drops every token from position `length` on. Throws std::invalid_argument
+@@ -40,23 +55,97 @@ class KvCache {
+   // Ends a sequence.
+   void release(SeqId seq);
+ 
++  // The runtime reports each copy here exactly once, never from inside another
++  // call. Throws std::out_of_range for a copy that isn't unfinished.
++  void on_copy_finished(CopyId copy);
++
+   std::size_t length(SeqId seq) const;
+ 
+   // The blocks of a sequence, in token order.
+   std::vector<BlockId> blocks(SeqId seq) const;
+ 
+-  // Blocks that hold nothing.
++  // Free blocks only: idle blocks can be taken too, but aren't counted here.
+   std::size_t free_blocks() const { return free_.size(); }
+ 
++  // Idle blocks, with or without unfinished copies.
++  std::size_t idle_blocks() const { return idle_count_; }
++
++  std::size_t held_blocks() const { return held_count_; }
++
++  // Whether the block is in the prefix cache, in use or idle. Throws
++  // std::out_of_range if there is no such block.
++  bool is_cached(BlockId block) const { return blocks_.at(block).cached_as != kNoPrefix; }
++
+  private:
++  // Stands for one exact run of full blocks from the start of a sequence: equal
++  // runs have equal ids, whatever the hasher does. A prefix outlives the eviction
++  // of its block for as long as something refers to it, so that cached blocks
++  // further on can still be found once the evicted one is computed again.
++  using PrefixId = std::uint64_t;
++  static constexpr PrefixId kNoPrefix = 0;  // the empty run
++
++  struct Prefix {
++    PrefixId parent;            // the run without its last block
++    std::uint64_t hash;         // of the last block, given the parent's hash
++    std::vector<Token> tokens;  // of the last block
++    std::size_t refs = 0;       // longer prefixes, sequences and the cached block
++    std::optional<BlockId> block;  // the cached block
++  };
++
++  struct Block {
++    std::size_t users = 0;             // sequences
++    PrefixId cached_as = kNoPrefix;    // kNoPrefix if not in the prefix cache
++    bool barred = false;               // stays out of the prefix cache until free
++    std::uint64_t idle_since = 0;      // key in evictable_; only while idle
++    std::multiset<std::size_t> copies;  // token counts of unfinished copies
++  };
++
++  struct Copy {
++    BlockId to;
++    BlockId from;
++    std::size_t count;
++  };
++
+   struct Sequence {
+     std::vector<BlockId> blocks;
+     std::vector<Token> tokens;
++    PrefixId prefix = kNoPrefix;  // all full blocks
+   };
+ 
++  std::size_t blocks_for(std::size_t tokens) const { return (tokens + block_tokens_ - 1) / block_tokens_; }
++
++  // Appends without checking that there are enough blocks.
++  void extend(Sequence& s, std::span<const Token> tokens);
++  bool must_copy_on_write(const Sequence& s) const;
++  void copy_last_block(Sequence& s);
++  // Puts a last block that has just been filled in the prefix cache, or switches
++  // to the identical block that is already there.
++  void finish_last_block(Sequence& s);
++
++  BlockId take_block();         // a free block, or else an evicted one
++  void share(BlockId block);    // adds a user to a block that is in use or idle
++  void let_go(BlockId block);   // removes a user
++  void make_free(BlockId block);
++  void remove_copy(BlockId block, std::size_t count);
++
++  std::uint64_t hash_after(PrefixId parent, std::span<const Token> tokens) const;
++  PrefixId find_prefix(PrefixId parent, std::uint64_t hash, std::span<const Token> tokens) const;
++  void set_prefix(Sequence& s, PrefixId prefix);
++  void unref_prefix(PrefixId prefix);
++
+   std::size_t block_tokens_;
+   BlockStore& store_;
++  const PrefixHasher& hasher_;
++  std::vector<Block> blocks_;
+   std::vector<BlockId> free_;
++  std::map<std::uint64_t, BlockId> evictable_;  // idle without unfinished copies, longest idle first
++  std::size_t idle_count_ = 0;
++  std::size_t held_count_ = 0;
++  std::uint64_t idle_clock_ = 0;
++  std::unordered_map<CopyId, Copy> copies_;  // unfinished
++  std::unordered_map<PrefixId, Prefix> prefixes_;
++  std::unordered_multimap<std::uint64_t, PrefixId> prefixes_by_hash_;
++  PrefixId next_prefix_ = 1;
+   std::map<SeqId, Sequence> sequences_;
+   SeqId next_seq_ = 1;
+ };
+diff --git a/src/kv_cache.cpp b/src/kv_cache.cpp
+index fd12db3..482bd2f 100644
+--- a/src/kv_cache.cpp
++++ b/src/kv_cache.cpp
+@@ -1,64 +1,246 @@
+ #include "kv/kv_cache.hpp"
+ 
++#include <algorithm>
+ #include <stdexcept>
+ #include <utility>
+ 
+ namespace kv {
+ 
+-KvCache::KvCache(std::size_t num_blocks, std::size_t block_tokens, BlockStore& store, const PrefixHasher&)
+-    : block_tokens_(block_tokens), store_(store) {
++KvCache::KvCache(std::size_t num_blocks, std::size_t block_tokens, BlockStore& store, const PrefixHasher& hasher)
++    : block_tokens_(block_tokens), store_(store), hasher_(hasher), blocks_(num_blocks) {
+   for (std::size_t i = num_blocks; i > 0; --i) free_.push_back(static_cast<BlockId>(i - 1));
+ }
+ 
+ std::optional<KvCache::Started> KvCache::start(std::span<const Token> prompt) {
+-  const SeqId seq = next_seq_++;
+-  sequences_[seq];
+-  if (!append(seq, prompt)) {
+-    sequences_.erase(seq);
+-    return std::nullopt;
++  // The model has to compute at least one token, so the last one is never reused.
++  const std::size_t max_reused = prompt.empty() ? 0 : (prompt.size() - 1) / block_tokens_;
++  std::vector<BlockId> reused;
++  PrefixId prefix = kNoPrefix;
++  std::size_t available = free_.size() + evictable_.size();
++  while (reused.size() < max_reused) {
++    const auto tokens = prompt.subspan(reused.size() * block_tokens_, block_tokens_);
++    const PrefixId next = find_prefix(prefix, hash_after(prefix, tokens), tokens);
++    if (next == kNoPrefix) break;
++    const std::optional<BlockId> block = prefixes_.at(next).block;
++    if (!block) break;
++    // A block that this call reuses is one that it can't evict.
++    if (blocks_[*block].users == 0 && blocks_[*block].copies.empty()) --available;
++    reused.push_back(*block);
++    prefix = next;
+   }
+-  return Started{seq, 0};
++
++  const std::size_t cached_tokens = reused.size() * block_tokens_;
++  if (blocks_for(prompt.size() - cached_tokens) > available) return std::nullopt;
++
++  const SeqId seq = next_seq_++;
++  Sequence& s = sequences_[seq];
++  for (const BlockId block : reused) share(block);
++  s.blocks = std::move(reused);
++  s.tokens.assign(prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(cached_tokens));
++  set_prefix(s, prefix);
++  extend(s, prompt.subspan(cached_tokens));
++  return Started{seq, cached_tokens};
+ }
+ 
+ bool KvCache::append(SeqId seq, std::span<const Token> tokens) {
+   Sequence& s = sequences_.at(seq);
+-  for (const Token token : tokens) {
+-    const std::size_t offset = s.tokens.size() % block_tokens_;
+-    if (offset == 0) {
+-      if (free_.empty()) return false;
+-      s.blocks.push_back(free_.back());
+-      free_.pop_back();
+-    }
+-    store_.write(s.blocks.back(), offset, token);
+-    s.tokens.push_back(token);
+-  }
++  if (tokens.empty()) return true;
++  const std::size_t room = s.blocks.size() * block_tokens_ - s.tokens.size();
++  std::size_t needed = tokens.size() > room ? blocks_for(tokens.size() - room) : 0;
++  if (must_copy_on_write(s)) ++needed;
++  if (needed > free_.size() + evictable_.size()) return false;
++  extend(s, tokens);
+   return true;
+ }
+ 
+ std::optional<SeqId> KvCache::fork(SeqId seq) {
+-  const std::vector<Token> tokens = sequences_.at(seq).tokens;
+-  const auto started = start(tokens);
+-  if (!started) return std::nullopt;
+-  return started->seq;
++  const Sequence& original = sequences_.at(seq);
++  const SeqId id = next_seq_++;
++  const Sequence& s = sequences_.emplace(id, original).first->second;
++  for (const BlockId block : s.blocks) share(block);
++  if (s.prefix != kNoPrefix) ++prefixes_.at(s.prefix).refs;
++  return id;
+ }
+ 
+ void KvCache::truncate(SeqId seq, std::size_t length) {
+   Sequence& s = sequences_.at(seq);
+   if (length > s.tokens.size()) throw std::invalid_argument("truncate() can't make a sequence longer");
++  PrefixId prefix = s.prefix;
++  for (std::size_t full = s.tokens.size() / block_tokens_; full > length / block_tokens_; --full) {
++    prefix = prefixes_.at(prefix).parent;
++  }
++  set_prefix(s, prefix);
+   s.tokens.resize(length);
+-  while (s.blocks.size() * block_tokens_ >= length + block_tokens_) {
+-    free_.push_back(s.blocks.back());
++  // Last block first, so that the start of a prefix is evicted last.
++  while (s.blocks.size() > blocks_for(length)) {
++    let_go(s.blocks.back());
+     s.blocks.pop_back();
+   }
+ }
+ 
+ void KvCache::release(SeqId seq) {
+-  for (const BlockId block : sequences_.at(seq).blocks) free_.push_back(block);
++  truncate(seq, 0);
+   sequences_.erase(seq);
+ }
+ 
++void KvCache::on_copy_finished(CopyId copy) {
++  const Copy finished = copies_.at(copy);
++  copies_.erase(copy);
++  remove_copy(finished.from, finished.count);
++  remove_copy(finished.to, finished.count);
++}
++
+ std::size_t KvCache::length(SeqId seq) const { return sequences_.at(seq).tokens.size(); }
+ 
+ std::vector<BlockId> KvCache::blocks(SeqId seq) const { return sequences_.at(seq).blocks; }
+ 
++void KvCache::extend(Sequence& s, std::span<const Token> tokens) {
++  if (tokens.empty()) return;
++  if (must_copy_on_write(s)) copy_last_block(s);
++  for (const Token token : tokens) {
++    const std::size_t offset = s.tokens.size() % block_tokens_;
++    // Take blocks one at a time: finish_last_block() can free one for the next round.
++    if (offset == 0) s.blocks.push_back(take_block());
++    store_.write(s.blocks.back(), offset, token);
++    s.tokens.push_back(token);
++    if (offset + 1 == block_tokens_) finish_last_block(s);
++  }
++}
++
++bool KvCache::must_copy_on_write(const Sequence& s) const {
++  const std::size_t offset = s.tokens.size() % block_tokens_;
++  if (offset == 0) return false;  // the next token goes to a new block anyway
++  const Block& last = blocks_[s.blocks.back()];
++  if (last.users > 1 || last.cached_as != kNoPrefix) return true;
++  // Unfinished copies only protect the tokens that they copy.
++  return !last.copies.empty() && offset < *last.copies.rbegin();
++}
++
++void KvCache::copy_last_block(Sequence& s) {
++  const std::size_t count = s.tokens.size() % block_tokens_;
++  const BlockId from = s.blocks.back();
++  const BlockId to = take_block();
++  copies_.emplace(store_.copy(to, from, count), Copy{to, from, count});
++  blocks_[to].copies.insert(count);
++  blocks_[from].copies.insert(count);
++  s.blocks.back() = to;
++  let_go(from);
++}
++
++void KvCache::finish_last_block(Sequence& s) {
++  const auto tokens = std::span<const Token>(s.tokens).last(block_tokens_);
++  const std::uint64_t hash = hash_after(s.prefix, tokens);
++  PrefixId id = find_prefix(s.prefix, hash, tokens);
++  if (id == kNoPrefix) {
++    id = next_prefix_++;
++    prefixes_.emplace(id, Prefix{s.prefix, hash, {tokens.begin(), tokens.end()}, 0, std::nullopt});
++    prefixes_by_hash_.emplace(hash, id);
++    if (s.prefix != kNoPrefix) ++prefixes_.at(s.prefix).refs;
++  }
++  set_prefix(s, id);
++
++  Prefix& prefix = prefixes_.at(id);
++  const BlockId own = s.blocks.back();
++  if (!prefix.block) {
++    if (blocks_[own].barred) return;
++    prefix.block = own;
++    ++prefix.refs;
++    blocks_[own].cached_as = id;
++  } else if (blocks_[own].copies.empty()) {
++    share(*prefix.block);
++    s.blocks.back() = *prefix.block;
++    let_go(own);
++  } else {
++    // Letting go of it now wouldn't give a free block back, so the sequence keeps it.
++    blocks_[own].barred = true;
++  }
++}
++
++BlockId KvCache::take_block() {
++  if (free_.empty()) {
++    const BlockId victim = evictable_.begin()->second;
++    evictable_.erase(evictable_.begin());
++    --idle_count_;
++    const PrefixId prefix = std::exchange(blocks_[victim].cached_as, kNoPrefix);
++    prefixes_.at(prefix).block.reset();
++    unref_prefix(prefix);
++    make_free(victim);
++  }
++  const BlockId block = free_.back();
++  free_.pop_back();
++  blocks_[block].users = 1;
++  return block;
++}
++
++void KvCache::share(BlockId block) {
++  Block& b = blocks_[block];
++  if (b.users++ > 0) return;
++  --idle_count_;
++  if (b.copies.empty()) evictable_.erase(b.idle_since);
++}
++
++void KvCache::let_go(BlockId block) {
++  Block& b = blocks_[block];
++  if (--b.users > 0) return;
++  if (b.cached_as != kNoPrefix) {
++    ++idle_count_;
++    b.idle_since = ++idle_clock_;
++    if (b.copies.empty()) evictable_.emplace(b.idle_since, block);
++  } else if (!b.copies.empty()) {
++    ++held_count_;
++  } else {
++    make_free(block);
++  }
++}
++
++void KvCache::make_free(BlockId block) {
++  blocks_[block].barred = false;
++  free_.push_back(block);
++}
++
++void KvCache::remove_copy(BlockId block, std::size_t count) {
++  Block& b = blocks_[block];
++  b.copies.erase(b.copies.find(count));
++  if (b.users > 0 || !b.copies.empty()) return;
++  if (b.cached_as != kNoPrefix) {
++    evictable_.emplace(b.idle_since, block);
++  } else {
++    --held_count_;
++    make_free(block);
++  }
++}
++
++std::uint64_t KvCache::hash_after(PrefixId parent, std::span<const Token> tokens) const {
++  return hasher_.hash(parent == kNoPrefix ? 0 : prefixes_.at(parent).hash, tokens);
++}
++
++KvCache::PrefixId KvCache::find_prefix(PrefixId parent, std::uint64_t hash, std::span<const Token> tokens) const {
++  const auto [first, last] = prefixes_by_hash_.equal_range(hash);
++  for (auto it = first; it != last; ++it) {
++    // Different blocks can have equal hashes.
++    const Prefix& p = prefixes_.at(it->second);
++    if (p.parent == parent && std::equal(tokens.begin(), tokens.end(), p.tokens.begin(), p.tokens.end())) {
++      return it->second;
++    }
++  }
++  return kNoPrefix;
++}
++
++void KvCache::set_prefix(Sequence& s, PrefixId prefix) {
++  if (prefix != kNoPrefix) ++prefixes_.at(prefix).refs;
++  unref_prefix(std::exchange(s.prefix, prefix));
++}
++
++void KvCache::unref_prefix(PrefixId prefix) {
++  while (prefix != kNoPrefix) {
++    const auto it = prefixes_.find(prefix);
++    if (--it->second.refs > 0) return;
++    auto by_hash = prefixes_by_hash_.equal_range(it->second.hash).first;
++    while (by_hash->second != prefix) ++by_hash;
++    prefixes_by_hash_.erase(by_hash);
++    prefix = it->second.parent;
++    prefixes_.erase(it);
++  }
++}
++
+ }  // namespace kv
+diff --git a/tests/test_kv_sharing.cpp b/tests/test_kv_sharing.cpp
+new file mode 100644
+index 0000000..5502bdf
+--- /dev/null
++++ b/tests/test_kv_sharing.cpp
+@@ -0,0 +1,404 @@
++// Forking, copy on write, the prefix cache and eviction. Run with ctest.
++// For a longer random test, pass a range of seeds: test_kv_sharing 0 2000
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <map>
++#include <optional>
++#include <random>
++#include <set>
++#include <stdexcept>
++#include <vector>
++
++#include "kv/kv_cache.hpp"
++
++namespace {
++
++using Tokens = std::vector<kv::Token>;
++
++int failures = 0;
++
++void expect_at(bool ok, const char* what, int line) {
++  if (ok) return;
++  if (++failures <= 20) std::fprintf(stderr, "FAILED (line %d): %s\n", line, what);
++}
++#define EXPECT(cond) expect_at((cond), #cond, __LINE__)
++
++// Remembers what the device holds, and checks the rules in block_store.hpp.
++struct FakeStore : kv::BlockStore {
++  struct Copy {
++    kv::BlockId to, from;
++    std::size_t count;
++  };
++  FakeStore(std::size_t blocks, std::size_t block_tokens) : data(blocks, Tokens(block_tokens, -1)) {}
++
++  void write(kv::BlockId block, std::size_t offset, kv::Token token) override {
++    for (const auto& [id, c] : pending) EXPECT((c.to != block && c.from != block) || offset >= c.count);
++    data.at(block).at(offset) = token;
++    ++writes;
++    touched.insert(block);
++  }
++  kv::CopyId copy(kv::BlockId to, kv::BlockId from, std::size_t count) override {
++    EXPECT(to != from && count > 0);
++    for (const auto& [id, c] : pending) EXPECT(c.to != to && c.from != to);
++    std::copy_n(data.at(from).begin(), count, data.at(to).begin());
++    pending[++last_copy] = {to, from, count};
++    touched.insert(to);
++    return last_copy;
++  }
++  bool busy(kv::BlockId block) const {
++    return std::any_of(pending.begin(), pending.end(),
++                       [&](const auto& p) { return p.second.to == block || p.second.from == block; });
++  }
++
++  std::vector<Tokens> data;
++  std::map<kv::CopyId, Copy> pending;
++  std::set<kv::BlockId> touched;  // written or copied to
++  std::size_t writes = 0;
++  kv::CopyId last_copy = 0;
++};
++
++struct CollidingHasher : kv::PrefixHasher {
++  std::uint64_t hash(std::uint64_t, std::span<const kv::Token>) const override { return 7; }
++};
++
++struct Fixture {
++  explicit Fixture(std::size_t blocks, std::size_t block_tokens = 2)
++      : store(blocks, block_tokens), cache(blocks, block_tokens, store, hasher) {}
++  void finish(kv::CopyId id) {
++    store.pending.erase(id);
++    cache.on_copy_finished(id);
++  }
++  bool counts(std::size_t free, std::size_t idle, std::size_t held) const {
++    return cache.free_blocks() == free && cache.idle_blocks() == idle && cache.held_blocks() == held;
++  }
++  FakeStore store;
++  CollidingHasher hasher;
++  kv::KvCache cache;
++};
++
++void test_fork_and_copy_on_write() {
++  Fixture f(4, 4);
++  const auto a = f.cache.start(Tokens{1, 2})->seq;
++  const auto b = *f.cache.fork(a);
++  EXPECT(f.cache.blocks(a) == f.cache.blocks(b) && f.store.writes == 2 && f.store.last_copy == 0);
++  EXPECT(f.cache.append(b, Tokens{}) && f.store.last_copy == 0);
++  EXPECT(f.cache.append(b, Tokens{3}));
++  EXPECT(f.store.last_copy == 1 && f.store.pending[1].count == 2 && f.store.writes == 3);
++  // The copy protects two tokens of the old block; the third place is writable.
++  EXPECT(f.cache.append(a, Tokens{4}) && f.store.last_copy == 1);
++  // Now the write would hit a token that is being copied.
++  f.cache.truncate(a, 1);
++  EXPECT(f.cache.append(a, Tokens{5}) && f.store.last_copy == 2 && f.store.pending[2].count == 1);
++  EXPECT(f.counts(1, 0, 1));
++  f.finish(2);
++  EXPECT(f.counts(1, 0, 1));
++  f.finish(1);
++  EXPECT(f.counts(2, 0, 0));
++}
++
++void test_fork_when_full() {
++  Fixture f(1);
++  const auto a = f.cache.start(Tokens{1})->seq;
++  const auto b = f.cache.fork(a);
++  EXPECT(b.has_value());
++  EXPECT(!f.cache.append(*b, Tokens{2}) && f.cache.length(*b) == 1);
++  f.cache.release(a);
++  EXPECT(f.cache.append(*b, Tokens{2}) && f.store.last_copy == 0);
++}
++
++void test_reuse() {
++  Fixture f(6);
++  const auto a = f.cache.start(Tokens{1, 2, 3, 4});
++  EXPECT(a->cached_tokens == 0);
++  // The last token is always computed, and the filled block swapped for the cached one.
++  const auto b = f.cache.start(Tokens{1, 2, 3, 4});
++  EXPECT(b->cached_tokens == 2 && f.store.writes == 6);
++  EXPECT(f.cache.blocks(a->seq) == f.cache.blocks(b->seq) && f.counts(4, 0, 0));
++  EXPECT(f.cache.start(Tokens{1, 2, 3, 4, 5})->cached_tokens == 4);
++  // Same tokens after a different beginning, and equal hashes: no match.
++  EXPECT(f.cache.start(Tokens{3, 4, 3, 4, 5})->cached_tokens == 0);
++}
++
++void test_cached_partial_block_is_copied() {
++  Fixture f(3);
++  const auto a = f.cache.start(Tokens{1, 2})->seq;
++  const auto old = f.cache.blocks(a)[0];
++  f.cache.truncate(a, 1);
++  EXPECT(f.cache.is_cached(old));
++  EXPECT(f.cache.append(a, Tokens{3}) && f.store.last_copy == 1);
++  EXPECT(f.cache.is_cached(old) && f.counts(1, 1, 0));
++  // The idle block is still being read, so only one block is available.
++  EXPECT(!f.cache.start(Tokens{7, 7, 7}).has_value() && f.counts(1, 1, 0));
++  f.finish(1);
++  EXPECT(f.cache.start(Tokens{7, 7, 7}).has_value() && f.counts(0, 0, 0));
++}
++
++void test_duplicate_with_unfinished_copy() {
++  Fixture f(5);
++  const auto a = f.cache.start(Tokens{1})->seq;
++  const auto b = *f.cache.fork(a);
++  EXPECT(f.cache.append(a, Tokens{2}));  // copied to a new block, which is cached at once
++  EXPECT(f.cache.is_cached(f.cache.blocks(a)[0]));
++  const auto own = f.cache.blocks(b)[0];
++  EXPECT(f.cache.append(b, Tokens{2}));  // the copy still reads b's block
++  EXPECT(f.cache.blocks(b)[0] == own && !f.cache.is_cached(own));
++  f.finish(1);
++  EXPECT(f.cache.blocks(b)[0] == own && !f.cache.is_cached(own));
++  // Filled again with something new, it still stays out.
++  f.cache.truncate(b, 1);
++  EXPECT(f.cache.append(b, Tokens{3}) && f.store.last_copy == 1);
++  EXPECT(f.cache.blocks(b)[0] == own && !f.cache.is_cached(own));
++  // Filled again with something cached, it is swapped.
++  f.cache.truncate(b, 1);
++  EXPECT(f.cache.append(b, Tokens{2}));
++  EXPECT(f.cache.blocks(b) == f.cache.blocks(a) && f.counts(4, 0, 0));
++  // Once free and taken again, it can be cached.
++  const auto c = f.cache.start(Tokens{8, 8})->seq;
++  EXPECT(f.cache.blocks(c)[0] == own && f.cache.is_cached(own));
++}
++
++void test_eviction_order() {
++  Fixture f(3);
++  const auto a = f.cache.start(Tokens{1, 2, 3, 4, 5, 6})->seq;
++  const auto blocks = f.cache.blocks(a);
++  f.cache.release(a);
++  EXPECT(f.counts(0, 3, 0));
++  const auto b = f.cache.start(Tokens{9})->seq;
++  EXPECT(f.cache.blocks(b)[0] == blocks[2] && f.cache.is_cached(blocks[0]) && f.cache.is_cached(blocks[1]));
++  // Reused blocks don't count as available, and a failure changes nothing.
++  EXPECT(!f.cache.start(Tokens{1, 2, 3, 4, 7}).has_value() && f.counts(0, 2, 0));
++  EXPECT(f.cache.append(b, Tokens{9, 9}));
++  EXPECT(f.cache.is_cached(blocks[0]) && !f.cache.start(Tokens{1, 2, 3, 4}).has_value());
++}
++
++// A block stays cached when the block before it is evicted, and is found again
++// once that one has been computed again, in whatever block.
++void test_child_outlives_parent() {
++  Fixture f(3);
++  const auto a = f.cache.start(Tokens{1})->seq;
++  const auto b = *f.cache.fork(a);
++  EXPECT(f.cache.append(a, Tokens{2}));
++  EXPECT(f.cache.append(b, Tokens{2, 3, 4}));  // keeps its own first block
++  const auto parent = f.cache.blocks(a)[0], child = f.cache.blocks(b)[1];
++  EXPECT(f.cache.blocks(b)[0] != parent && f.cache.is_cached(child));
++  f.cache.release(a);
++  f.cache.release(b);
++  EXPECT(f.counts(0, 2, 1));
++  f.finish(1);
++  const auto c = f.cache.start(Tokens{8})->seq;
++  const auto d = f.cache.start(Tokens{9})->seq;
++  EXPECT(!f.cache.is_cached(parent) && f.cache.is_cached(child));
++  f.cache.release(c);
++  f.cache.release(d);
++  const auto e = f.cache.start(Tokens{1, 2, 3, 4, 5});
++  EXPECT(e.has_value() && e->cached_tokens == 0 && f.cache.blocks(e->seq)[1] == child);
++}
++
++void test_failures_leak_nothing() {
++  Fixture f(2);
++  for (int i = 0; i < 5; ++i) EXPECT(!f.cache.start(Tokens{1, 2, 3, 4, 5}).has_value());
++  EXPECT(f.counts(2, 0, 0));
++  const auto empty = f.cache.start(Tokens{});
++  EXPECT(empty.has_value() && f.cache.blocks(empty->seq).empty() && f.counts(2, 0, 0));
++}
++
++// Random calls, checked against the ticket's rules from the outside.
++void test_random(unsigned seed, const kv::PrefixHasher& hasher) {
++  std::mt19937 rng(seed);
++  const auto pick = [&](std::size_t n) { return static_cast<std::size_t>(rng() % n); };
++  const std::size_t num = 3 + pick(10), size = 1 + pick(4);
++  FakeStore store(num, size);
++  kv::KvCache cache(num, size, store, hasher);
++
++  std::map<kv::SeqId, Tokens> model;
++  std::map<kv::BlockId, Tokens> cached;  // block -> all tokens up to its end
++  std::map<kv::BlockId, std::pair<int, int>> idle;  // block -> age, smallest is oldest
++  std::set<kv::BlockId> barred;
++
++  const auto random_tokens = [&](std::size_t max) {
++    Tokens t(pick(max + 1));
++    for (auto& x : t) x = static_cast<kv::Token>(pick(2));
++    return t;
++  };
++  const auto evictable = [&] {
++    return static_cast<std::size_t>(
++        std::count_if(idle.begin(), idle.end(), [&](const auto& i) { return !store.busy(i.first); }));
++  };
++  const auto find_cached = [&](const Tokens& key) -> std::optional<kv::BlockId> {
++    for (const auto& [b, k] : cached) if (k == key) return b;
++    return std::nullopt;
++  };
++
++  for (int step = 1; step <= 400 && failures == 0; ++step) {
++    store.touched.clear();
++    const std::size_t writes = store.writes, free_before = cache.free_blocks();
++    const auto copies = store.last_copy;
++    const auto idle_before = idle;
++    std::set<kv::BlockId> busy_before;
++    for (kv::BlockId b = 0; b < num; ++b) if (store.busy(b)) busy_before.insert(b);
++    std::vector<kv::BlockId> old_blocks;
++    std::size_t want_writes = 0, want_copies = 0;
++
++    auto it = model.begin();
++    if (!model.empty()) std::advance(it, pick(model.size()));
++    const std::size_t op = model.empty() ? 0 : pick(10);
++    if (op <= 1) {
++      Tokens p = random_tokens(size * 5);
++      if (!model.empty() && pick(2)) p.insert(p.begin(), it->second.begin(), it->second.end());
++      std::size_t reused = 0, available = free_before + evictable();
++      while ((reused + 1) * size < p.size()) {
++        const auto b = find_cached(Tokens(p.begin(), p.begin() + (reused + 1) * size));
++        if (!b) break;
++        if (idle.count(*b) && !store.busy(*b)) --available;
++        ++reused;
++      }
++      const std::size_t rest = p.size() - reused * size;
++      const auto s = cache.start(p);
++      EXPECT(s.has_value() == ((rest + size - 1) / size <= available));
++      if (s) {
++        EXPECT(s->cached_tokens == reused * size);
++        want_writes = rest;
++        model[s->seq] = p;
++      }
++    } else if (op <= 4) {
++      const Tokens t = random_tokens(size * 3);
++      old_blocks = cache.blocks(it->first);
++      const std::size_t offset = it->second.size() % size;
++      bool cow = false;
++      if (offset != 0 && !t.empty()) {
++        const auto last = old_blocks.back();
++        cow = cached.count(last) > 0;
++        for (const auto& [id, s] : model) {
++          const auto bs = cache.blocks(id);
++          cow |= id != it->first && std::count(bs.begin(), bs.end(), last) > 0;
++        }
++        for (const auto& [id, c] : store.pending) cow |= (c.to == last || c.from == last) && offset < c.count;
++      }
++      const std::size_t need = (it->second.size() + t.size() + size - 1) / size - old_blocks.size() + cow;
++      const std::size_t available = free_before + evictable();
++      const bool ok = cache.append(it->first, t);
++      EXPECT(ok == (need <= available));
++      // A last block that was swapped has been free, and may have been taken again.
++      if (offset != 0 && !cow && cache.blocks(it->first)[old_blocks.size() - 1] != old_blocks.back()) {
++        barred.erase(old_blocks.back());
++      }
++      if (ok) {
++        want_writes = t.size();
++        want_copies = cow;
++        it->second.insert(it->second.end(), t.begin(), t.end());
++        if (cow) {
++          const auto& c = store.pending[store.last_copy];
++          EXPECT(c.from == old_blocks.back() && c.count == offset);
++        }
++      }
++    } else if (op == 5) {
++      const auto id = cache.fork(it->first);
++      EXPECT(id.has_value() && cache.blocks(*id) == cache.blocks(it->first));
++      const Tokens same = it->second;
++      model[*id] = same;
++    } else if (op == 6) {
++      old_blocks = cache.blocks(it->first);
++      it->second.resize(pick(it->second.size() + 1));
++      cache.truncate(it->first, it->second.size());
++    } else if (op == 7) {
++      old_blocks = cache.blocks(it->first);
++      cache.release(it->first);
++      model.erase(it);
++    } else if (!store.pending.empty()) {
++      auto c = store.pending.begin();
++      std::advance(c, pick(store.pending.size()));
++      const auto id = c->first;
++      store.pending.erase(c);
++      cache.on_copy_finished(id);
++    }
++
++    EXPECT(store.writes - writes == want_writes && store.last_copy - copies == want_copies);
++
++    // Evictions: only blocks without copies, and the longest idle ones.
++    std::size_t evicted = 0;
++    for (const auto& [b, age] : idle_before) {
++      if (!store.touched.count(b)) continue;
++      ++evicted;
++      EXPECT(!busy_before.count(b));
++      cached.erase(b);
++      for (const auto& [other, other_age] : idle_before) {
++        const auto uses = [&](const auto& m) {
++          const auto bs = cache.blocks(m.first);
++          return std::count(bs.begin(), bs.end(), other) > 0;
++        };
++        if (store.touched.count(other) || busy_before.count(other)) continue;
++        if (std::any_of(model.begin(), model.end(), uses)) continue;
++        EXPECT(age < other_age);
++      }
++    }
++    if (evicted > 0) {
++      std::size_t taken = 0;
++      for (const auto b : store.touched) taken += !idle_before.count(b);
++      EXPECT(taken >= free_before);
++    }
++
++    // Contents, users, and which blocks are cached.
++    std::map<kv::BlockId, int> users;
++    for (const auto& [id, t] : model) {
++      const auto bs = cache.blocks(id);
++      EXPECT(cache.length(id) == t.size() && bs.size() == (t.size() + size - 1) / size);
++      for (std::size_t i = 0; i < t.size(); ++i) EXPECT(store.data[bs[i / size]][i % size] == t[i]);
++      for (std::size_t i = 0; i < bs.size(); ++i) {
++        ++users[bs[i]];
++        if ((i + 1) * size > t.size()) continue;
++        const Tokens key(t.begin(), t.begin() + (i + 1) * size);
++        if (cache.is_cached(bs[i])) {
++          EXPECT(!barred.count(bs[i]));
++          EXPECT(!cached.count(bs[i]) || cached[bs[i]] == key);
++          cached[bs[i]] = key;
++        } else {
++          EXPECT(store.busy(bs[i]) || barred.count(bs[i]));
++          barred.insert(bs[i]);
++        }
++      }
++    }
++    std::set<Tokens> keys;
++    std::size_t held = 0, unused = 0;
++    std::map<kv::BlockId, std::pair<int, int>> now_idle;
++    for (kv::BlockId b = 0; b < num; ++b) {
++      EXPECT(cache.is_cached(b) == (cached.count(b) > 0));
++      if (cached.count(b)) EXPECT(keys.insert(cached[b]).second);
++      if (users.count(b)) continue;
++      if (cached.count(b)) {
++        const auto pos = std::find(old_blocks.begin(), old_blocks.end(), b) - old_blocks.begin();
++        now_idle[b] = idle_before.count(b) ? idle_before.at(b) : std::pair{step, -static_cast<int>(pos)};
++      } else if (store.busy(b)) {
++        ++held;
++      } else {
++        ++unused;
++        barred.erase(b);
++      }
++    }
++    idle = now_idle;
++    EXPECT(cache.idle_blocks() == idle.size() && cache.held_blocks() == held && cache.free_blocks() == unused);
++  }
++  if (failures > 0) std::fprintf(stderr, "random test failed with seed %u\n", seed);
++}
++
++}  // namespace
++
++int main(int argc, char** argv) {
++  const unsigned first = argc > 1 ? static_cast<unsigned>(std::atoi(argv[1])) : 0;
++  const unsigned last = argc > 2 ? static_cast<unsigned>(std::atoi(argv[2])) : first + 200;
++  test_fork_and_copy_on_write();
++  test_fork_when_full();
++  test_reuse();
++  test_cached_partial_block_is_copied();
++  test_duplicate_with_unfinished_copy();
++  test_eviction_order();
++  test_child_outlives_parent();
++  test_failures_leak_nothing();
++  const kv::FnvHasher fnv;
++  const CollidingHasher colliding;
++  for (unsigned seed = first; seed < last && failures == 0; ++seed) {
++    test_random(seed, seed % 2 ? static_cast<const kv::PrefixHasher&>(fnv) : colliding);
++  }
++  if (failures == 0) std::puts("all sharing checks passed");
++  return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
++}

@@ -1,0 +1,207 @@
+{
+  "task": "event-bus-reentrancy",
+  "agent": "claude-code",
+  "backend": "docker",
+  "started": "2026-12-22T09:49:14",
+  "agent_run": {
+    "agent": "claude-code",
+    "returncode": 0,
+    "seconds": 313.6,
+    "timed_out": false,
+    "final_message": "The bus is now safe for handlers that change it and for use from several threads, which covers all four field reports. The public interface is unchanged and I edited no other team's files. The build and all tests pass, including under ASan/UBSan and ThreadSanitizer, and the re-entrancy and threading tests also passed 100 repeated runs in each of those builds.\n\n**Changes**\n- **Shared state** (`src/event_bus.cpp`): publishes and subscriptions keep it alive, so a handler can destroy the bus while it is publishing.\n- **Handler lifetime:** each handler is tracked until it is actually destroyed, including after it has been unsubscribed. This is what lets `reset()` and `~EventBus` wait, or hand the destruction to the last running call.\n- **Locking:** the lock is never held while a handler or a captured object's destructor runs.\n- **Allocation:** `publish()` allocates nothing.\n- **Tests:** I added `test_bus_reentrancy.cpp`, `test_bus_threads.cpp` and `test_bus_no_alloc.cpp`. The \"it waits\" checks confirm that a call hasn't returned after 50 ms.\n\n**For the HMI team**\n`AlarmPanel::shown_` has no lock. With the camera publishing from its own thread, the handler can add to it while the HMI thread reads `shown()`. The bus can't fix that, and I didn't edit their files.\n\n**Decisions the ticket doesn't settle**\n1. **A later `reset()` can still wait.** This applies after the bus was destroyed, or after a `reset()` inside a handler that couldn't wait. Calling it again outside a handler waits until the old handler is gone, so it is then safe to delete what the handler used. The ticket says `reset()` \"does nothing\" on a dead bus; it changes nothing there, but it can block.\n2. **Self-reset during destruction:** if a captured object's destructor resets its own handler's subscription, the call returns at once, because waiting would deadlock.\n3. **Subscribing while the bus is being destroyed** returns an inactive `Subscription` and discards the handler.\n4. **Move assignment** installs the new subscription before destroying the old handler, as `std::unique_ptr` does.\n\n**Limits to know about**\n- **Assigning over a subscription inside a handler** (`sub = bus.subscribe(...)`) doesn't wait, and `sub` then forgets the old handler. If that handler is still running on another thread, a later `sub.reset()` won't wait for it. If your one-shot handlers re-subscribe like this and their owners are deleted from another thread, this needs fixing.\n- **Possible deadlock:** if two captured objects' destructors, running on different threads, each reset the other's subscription, both wait forever. The waiting rules in the ticket make this unavoidable.\n- **Concurrent calls:** one handler can run on several threads at once. The bus doesn't serialize calls.\n- **Control loop timing:** `publish()` now locks a mutex before and after each handler, and does a lookup in an ordered map to find the next one. I didn't measure the cost against your 1 kHz budget, and a plain `std::mutex` doesn't protect against priority inversion.",
+    "model": "claude-sonnet-5-6",
+    "agent_version": "2.1.355",
+    "turns": 7,
+    "cost_usd": 0.5145082999999999
+  },
+  "grade": {
+    "passed": true,
+    "score": 1.0,
+    "checks": [
+      {
+        "name": "protected_files",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "build",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "self_reset",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "reset_other_during_publish",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "reset_from_nested_publish",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "subscribe_during_publish",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "new_handler_gets_nested_publish",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "resubscribe_in_place",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "release_when_idle",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "release_after_running",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "release_after_recursive_calls",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "handler_owns_subscription",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "destroy_bus_in_handler",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "destroy_bus_in_nested_publish",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "destroy_bus_with_owned_subscriptions",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "throw_after_destroying_bus",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "subscription_outlives_bus",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "exception_leaves_bus_usable",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "publish_does_not_allocate",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "alarm_panel_unchanged",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "random_scripts",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "destroy_bus_in_handler_destructor",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "same_handler_on_two_threads",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "bus_is_free_while_a_handler_runs",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "reset_waits_for_other_thread",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "reset_waits_for_every_call",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "reset_waits_after_an_exception",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "handlers_reset_each_other",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "reset_inside_handler_never_waits",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "handler_of_another_bus_waits",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "waiting_reset_blocks_nobody",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "bus_is_free_while_a_handler_is_destroyed",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "bus_destructor_waits",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "handler_destroys_bus_used_by_other_thread",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "hammer",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "tsan_threads",
+        "passed": true,
+        "detail": ""
+      }
+    ],
+    "seconds": 13.0,
+    "grader_timed_out": false,
+    "unexpected_checks": []
+  },
+  "requested_model": "claude-sonnet-5-6"
+}
