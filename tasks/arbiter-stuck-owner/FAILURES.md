@@ -2,77 +2,76 @@
 
 This file covers two sets of trials on the same task version (the files as of commit `0edb988`; only this file has changed since):
 
-1. [After Stage 1](#after-stage-1-165-trials): 165 trials, December 17 to 21.
+1. [After Stage 1](#after-stage-1-175-trials): 175 trials, December 17 to 21.
 2. [Stage 1](#stage-1-20-trials): 20 trials, December 17, with the detailed analysis of the failure mode.
 
-## After Stage 1: 165 trials
+## After Stage 1: 175 trials
 
 **Every failure is still the one Stage 1 found: a missed grant, caught by `slow_waiter_loses_grant`. Opus 5.5 passed more often than Sonnet 5.5, but treat the size of the gap as provisional.**
 
 | Model | Trials | Passed | Pass rate (95% Wilson) | Mean score | Mean turns | Mean time | Cost (total) |
 |---|---|---|---|---|---|---|---|
-| claude-sonnet-5-5 | 87 | 50 | 57% (47% to 67%) | 0.980 | 4.8 | 56 s | $10.78 |
-| claude-opus-5-5 | 78 | 61 | 78% (68% to 86%) | 0.990 | 7.2 | 116 s | $30.50 |
+| claude-sonnet-5-5 | 92 | 52 | 57% (46% to 66%) | 0.979 | 4.8 | 55 s | $11.39 |
+| claude-opus-5-5 | 83 | 63 | 76% (66% to 84%) | 0.989 | 7.1 | 115 s | $32.35 |
 
-These are the 13 result folders on `run-results` from `20261217-231307-…` to `20261221-025011-…`. Claude Code was 2.1.352 in 155 trials and 2.1.353 in the last 10. All 54 failing trials scored 20 of 21 checks. Per-trial data: `results/2026-12-21-arbiter-stuck-owner-claude-code-*.json`.
+These are the 14 result folders on `run-results` from `20261217-231307-…` to `20261222-055545-…`. The last folder holds 10 trials of December 18 that were first published on December 22 (see [below](#trials-missing-from-run-results)). Claude Code was 2.1.352 in 165 trials and 2.1.353 in the 10 of December 21. All 60 failing trials scored 20 of 21 checks. Per-trial data: `results/2026-12-21-arbiter-stuck-owner-claude-code-*.json`.
 
 ### How sure is the Opus lead?
 
 | Trials counted | Sonnet | Opus | Fisher exact p (two-sided) |
 |---|---|---|---|
 | Stage 1 | 7/10 | 5/10 | 0.65 |
-| After Stage 1 | 50/87 | 61/78 | 0.005 |
-| After Stage 1, plus 10 unpublished trials (below) | 52/92 | 63/83 | 0.010 |
-| Everything, with Stage 1 and the unpublished trials | 59/102 | 68/93 | 0.035 |
+| After Stage 1 | 52/92 | 63/83 | 0.010 |
+| Both | 59/102 | 68/93 | 0.035 |
 
-The lead holds in each larger set, but these p-values are optimistic: batches were added over several days with no sample size fixed in advance, and the results were visible in between. A run with a trial count set beforehand would settle it.
+Opus leads in both larger sets, but these p-values are optimistic: batches were added over several days with no sample size fixed in advance, and the results were visible in between. A run with a trial count set beforehand would settle it.
 
-### Failure mode: missed grant (54 of 165; Sonnet 37/87, Opus 17/78)
+### Failure mode: missed grant (60 of 175; Sonnet 40/92, Opus 20/83)
 
-The mechanism is the one [described for Stage 1](#1-missed-grant-a-waiter-waits-for-the-current-grant-is-mine-8-of-20-sonnet-310-opus-510-also-shakedown-12). The final wait condition predicts the result in all 165 trials:
+The mechanism is the one [described for Stage 1](#1-missed-grant-a-waiter-waits-for-the-current-grant-is-mine-8-of-20-sonnet-310-opus-510-also-shakedown-12). The final wait condition predicts the result in all 175 trials:
 
 | Wait condition in `claim()` | Sonnet | Opus | Result |
 |---|---|---|---|
-| The *current* grant carries my ticket (`holder_ticket_ == ticket` and variants) | 37 | 17 | all fail |
-| Per-waiter flag (`self.granted`) | 36 | 42 | all pass |
-| Highest ticket granted so far (`last_granted_ >= ticket`) | 4 | 16 | all pass |
+| The *current* grant carries my ticket (`holder_ticket_ == ticket` and variants) | 40 | 20 | all fail |
+| Per-waiter flag (`self.granted`) | 37 | 43 | all pass |
+| Highest ticket granted so far (`last_granted_ >= ticket`) | 5 | 17 | all pass |
 | Set of granted tickets | 10 | 1 | all pass |
 | Other (queue position; waiter state with re-queue) | 0 | 2 | all pass |
 
-**Most of the bug is in the first draft, and agents seldom catch it.** The transcripts show 70 trials whose first draft had the bug, and 17 of those fixed it before finishing:
+**Most of the bug is in the first draft, and agents seldom catch it.** The transcripts show 77 trials whose first draft had the bug, and 18 of those fixed it before finishing:
 
 | | Sonnet | Opus |
 |---|---|---|
-| First draft had the bug | 43 of 87 | 27 of 78 |
-| Fixed it before finishing | 7 of 43 | 10 of 27 |
+| First draft had the bug | 46 of 92 | 31 of 83 |
+| Fixed it before finishing | 7 of 46 | 11 of 31 |
 
-Opus did better on both steps, but neither difference is significant alone (p = 0.06 and 0.08). The remaining failure, Sonnet `20261218-105959` trial 04, went the other way: it replaced a correct per-waiter flag with `granted_ticket_ == ticket`.
+Opus did better on both steps, but neither difference is significant alone (p = 0.10 and 0.06). The remaining failure, Sonnet `20261218-105959` trial 04, went the other way: it replaced a correct per-waiter flag with `granted_ticket_ == ticket`.
 
-How the 17 fixes came about:
+How the 18 fixes came about:
 
 - **Rereading the code (6, all Opus).** `20261217-233455` trial 03, before its fix: "if a granted waiter's lease expires before its thread wakes, an `==` predicate would strand it. Use a monotonic "granted up to" counter instead."
 - **The agent's own test hung (2).** `20261218-145730` Sonnet trial 03: "Real bug: a slow-waking waiter can miss its grant when the next grant overwrites `granted_ticket_`." The other is Opus `20261218-095431` trial 03.
-- **No reason given in the transcript (9; Opus 3, Sonnet 6).**
+- **No reason given in the transcript (10; Opus 4, Sonnet 6).**
 
-**Sanitizers don't catch it.** All 165 trials ran a ThreadSanitizer build, including the 54 that failed. The bug is a lost wake-up, not a data race, so it shows only if a test expires a waiter before it wakes.
+**Sanitizers don't catch it.** All 175 trials ran a ThreadSanitizer build, including the 60 that failed. The bug is a lost wake-up, not a data race, so it shows only if a test expires a waiter before it wakes.
 
-**Awareness separates the models.** 30 of Opus's 61 passing trials describe the case in their final message (a lease running out between the grant and the wake-up), against 6 of Sonnet's 50. This corrects the Stage 1 reading that a pass mostly reflects which design the agent happened to pick: that fits most Sonnet passes, but about half of Opus's passes show the case was considered.
+**Awareness separates the models.** 31 of Opus's 63 passing trials describe the case in their final message (a lease running out between the grant and the wake-up), against 6 of Sonnet's 52. This corrects the Stage 1 reading that a pass mostly reflects which design the agent happened to pick: that fits most Sonnet passes, but about half of Opus's passes show the case was considered.
 
-**One failing trial described the case and got its own code wrong.** Sonnet `20261218-105959` trial 04 says of a lease expiring in that gap: "that stacker would still return from `claim()` believing it holds the lift." Its `claim()` hangs instead. The other 53 failing trials don't mention it.
+**One failing trial described the case and got its own code wrong.** Sonnet `20261218-105959` trial 04 says of a lease expiring in that gap: "that stacker would still return from `claim()` believing it holds the lift." Its `claim()` hangs instead. The other 59 failing trials don't mention it.
 
-**Verdict: model limitation, as in Stage 1.** The contract is in the workspace header ("Blocks until the lift is granted to `id`"), and 111 trials met it.
+**Verdict: model limitation, as in Stage 1.** The contract is in the workspace header ("Blocks until the lift is granted to `id`"), and 115 trials met it.
 
 ### Re-grading
 
 Each trial's `changes.diff` was applied to a fresh `workspace/` and its functional checks run again (g++ 13.3, AddressSanitizer and UndefinedBehaviorSanitizer). The ThreadSanitizer stress check was not re-run.
 
-- **All 111 passing trials passed again**, and passed 20 more runs each of `slow_waiter_loses_grant` (1,000 rounds per trial). No lucky passes.
-- **All 54 failing trials failed again** on that check alone, and in 2 of 2 more runs.
-- 56 of the 165 diffs include a leftover build directory, so `git apply` needs `--exclude='build*/*'` (the known issue under [Harness issues](#harness-issues-found-no-effect-on-grades)).
+- **All 115 passing trials passed again**, and passed 20 more runs each of `slow_waiter_loses_grant` (1,000 rounds per trial). No lucky passes.
+- **All 60 failing trials failed again** on that check alone, and in 2 of 2 more runs.
+- 60 of the 175 diffs include a leftover build directory, so `git apply` needs `--exclude='build*/*'` (the known issue under [Harness issues](#harness-issues-found-no-effect-on-grades)).
 
 ### Trials missing from `run-results`
 
-- **10 finished trials were never published.** Actions run `50374580062` (request commit `711cec9`, December 18) completed 5 Sonnet and 5 Opus trials, but GitHub didn't start its publish job because of a GitHub Actions account limit. The job logs show Sonnet 2/5 and Opus 2/5, every failure at score 0.95; the failed check's name and the transcripts haven't been read. The uploads are kept until March 18, 2027 and can be recovered with `republish-request.toml`, without running any agent.
+- **10 finished trials were published late.** Actions run `50374580062` (request commit `711cec9`, December 18) completed 5 Sonnet and 5 Opus trials, but GitHub didn't start its publish job because of a GitHub Actions account limit. They were recovered from the run's uploads on December 22, without running any agent, and are counted above. Sonnet passed 2 of 5 and Opus 2 of 5.
 - **3 later requests never ran**, for the same reason (`3c1ed2b`, `b1c7f07`, `6ec6087`).
 - **7 Opus trials in `20261217-231307` never started.** The agent image failed to build (the step that installs Node.js and the agent CLIs), so these are infrastructure failures, not model failures. The logs don't say which command in that step failed.
 
@@ -151,7 +150,7 @@ Only two passing trials show they reasoned about the case:
 - **Opus 07** flagged it in its final message: "A queued stacker counts as having the lift from the moment it is granted, even before its thread wakes. If its lease runs out before it wakes, `claim()` still returns, and the stacker finds out through `heartbeat()` or `release()` returning `false`." (It also used a per-waiter condition variable and notifies under the lock, with a comment explaining the waiter's lifetime.)
 - **Sonnet 05** first wrote the failing predicate, `holder_ == id && granted_ticket_ == ticket`, then replaced it in its next edit, before running any test, with a set commented "tickets granted but not yet woken".
 
-The other 10 passes come from a design that is robust by construction: once a waiter's flag is set, nothing can unset it. So pass/fail on this task mostly measures which wait design the agent picks first, not whether it reasoned about revoked grants. That is worth knowing when reading the pass rates. (The later trials change this for Opus; see [After Stage 1](#after-stage-1-165-trials).)
+The other 10 passes come from a design that is robust by construction: once a waiter's flag is set, nothing can unset it. So pass/fail on this task mostly measures which wait design the agent picks first, not whether it reasoned about revoked grants. That is worth knowing when reading the pass rates. (The later trials change this for Opus; see [After Stage 1](#after-stage-1-175-trials).)
 
 All 20 trials raised faults after unlocking, used only the injected `Clock`, left the other teams' files alone and kept `Stacker` working.
 
