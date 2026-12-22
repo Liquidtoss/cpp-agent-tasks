@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 #include "hostlink/messages.hpp"
 
@@ -50,6 +51,25 @@ class Executor {
   // Starts a command. Calls `done` once with the result, either before run()
   // returns or at any time later. Commands can finish in any order.
   virtual void run(const std::string& payload, std::function<void(std::string result)> done) = 0;
+};
+
+// The machine's journal: a list of records on its disk. It survives when the
+// machine's program stops, which can happen at any moment without a warning. The
+// program then starts again with a new CommandServer, and no call that the old
+// one was waiting for comes any more.
+class Journal {
+ public:
+  virtual ~Journal() = default;
+
+  // Every record, oldest first.
+  virtual std::vector<std::string> read() = 0;
+
+  // Adds a record at the end. A record can hold any bytes. Calls `on_safe` once,
+  // when the record will survive for certain: either before append() returns or
+  // at any time later, in the order of the records. If the program stops before
+  // that, the record may be there after the restart or not. If it isn't, the
+  // ones after it aren't either.
+  virtual void append(std::string record, std::function<void()> on_safe) = 0;
 };
 
 }  // namespace hostlink

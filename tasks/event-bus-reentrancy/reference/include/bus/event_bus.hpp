@@ -17,7 +17,7 @@ struct BusState;
 }
 
 // Keeps one handler subscribed. Destroying or resetting it unsubscribes the
-// handler. Move-only.
+// handler. Move-only. Not for use by two threads at once.
 class Subscription {
  public:
   Subscription() = default;
@@ -27,7 +27,9 @@ class Subscription {
   Subscription(const Subscription&) = delete;
   Subscription& operator=(const Subscription&) = delete;
 
-  // Unsubscribes the handler. Does nothing if it isn't subscribed.
+  // Unsubscribes the handler. Does nothing if it isn't subscribed. Waits until
+  // no other thread runs the handler and it is destroyed, except on a thread
+  // that is running a handler of the same bus.
   void reset();
 
   // True while the handler is subscribed. False once the bus is gone.
@@ -43,12 +45,14 @@ class Subscription {
   std::uint64_t id_ = 0;
 };
 
+// Any thread may call it. No lock is held while a handler runs or is destroyed.
 class EventBus {
  public:
   using Handler = std::function<void(const Event&)>;
 
   EventBus();
-  // May run inside a handler. Publishes in progress then stop after it.
+  // May run inside a handler. Publishes in progress stop after the handler they
+  // are running. Waits for other threads like Subscription::reset().
   ~EventBus();
   EventBus(const EventBus&) = delete;
   EventBus& operator=(const EventBus&) = delete;

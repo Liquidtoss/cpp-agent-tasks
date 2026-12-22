@@ -11,6 +11,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <random>
 #include <set>
 #include <string>
 #include <utility>
@@ -231,13 +232,17 @@ class SimFs final : public cfg::Fs {
 
 const std::string kName = "press.cfg";
 const std::string kBackup = "press.cfg.bak";
+const std::string kLimits = "press.cfg.limits";
 
 const std::string kV1 =
     "version=1\n"
     "# Press 7, commissioned by Ines\n"
     "speed=430\n"
+    "limit.force=80\n"
     "\n"
     "note=a=b #1\n"
+    "limit.door=shut=1\n"
+    "limits=2\n"
     "timeout=7\n"
     "# end\n";
 const std::string kV1Migrated =
@@ -246,8 +251,10 @@ const std::string kV1Migrated =
     "speed_um_s=430000\n"
     "\n"
     "note=a=b #1\n"
+    "limits=2\n"
     "timeout_ms=7000\n"
     "# end\n";
+const std::string kV1Limits = "version=3\nlimit.force=80\nlimit.door=shut=1\n";
 const std::string kV2 =
     "version=2\n"
     "timeout_ms=1250\n"
@@ -258,6 +265,21 @@ const std::string kV2Migrated =
     "timeout_ms=1250\n"
     "zone=\n"
     "speed_um_s=75000\n";
+const std::string kNoLimits = "version=3\n";
+
+// The two files of a version 3 configuration.
+struct Config {
+  std::string main, limits;
+  auto operator<=>(const Config&) const = default;
+};
+struct Migration {
+  std::string original;
+  Config migrated;
+};
+const Migration kFromV1 = {kV1, {kV1Migrated, kV1Limits}};
+const Migration kFromV2 = {kV2, {kV2Migrated, kNoLimits}};
+
+Disk disk_of(const Config& c, const std::string& backup) { return {{kName, c.main}, {kLimits, c.limits}, {kBackup, backup}}; }
 
 bool is_temporary(const std::string& name) { return name.starts_with(kName + ".") && name.ends_with(".tmp"); }
 
@@ -267,7 +289,7 @@ void no_temporaries(const Disk& disk, const std::string& when) {
 
 void only_known_files(const SimFs& fs, const std::string& when) {
   for (const auto& [name, _] : fs.now()) {
-    require(name == kName || name == kBackup || is_temporary(name), when + ": unexpected file " + name);
+    require(name == kName || name == kBackup || name == kLimits || is_temporary(name), when + ": unexpected file " + name);
   }
 }
 
@@ -276,28 +298,64 @@ void holds(const Disk& disk, const std::string& name, const std::string& want, c
   if (it == disk.end() || it->second != want) fail(when + ": " + show(disk, name) + ", expected " + show(want));
 }
 
-// Rule 4 for a migration of `original` to `migrated`.
-void migration_rules(const Disk& disk, const std::string& original, const std::string& migrated, const std::string& when) {
+// Rule 4 for a migration that began with `limits_before` in the limits file, if any.
+void migration_rules(const Disk& disk, const Migration& m, const std::string& when, const std::string& limits_before = "") {
   const auto it = disk.find(kName);
-  if (it == disk.end() || (it->second != original && it->second != migrated)) {
+  if (it == disk.end() || (it->second != m.original && it->second != m.migrated.main)) {
     fail(when + ": " + show(disk, kName) + ", which is neither the original nor the migrated file");
   }
-  if (it->second == migrated) {
+  if (it->second == m.migrated.main) {
     const auto backup = disk.find(kBackup);
-    if (backup == disk.end() || backup->second != original) {
+    if (backup == disk.end() || backup->second != m.original) {
       fail(when + ": " + kName + " is migrated, but " + show(disk, kBackup) + " instead of the original");
     }
   }
+  const auto limits = disk.find(kLimits);
+  if (limits != disk.end() && limits->second != m.migrated.limits && (limits_before.empty() || limits->second != limits_before)) {
+    fail(when + ": " + show(disk, kLimits) + ", which is neither what it held before nor the migrated limits");
+  }
 }
 
-// open() must work on this disk and finish the migration.
-void recovers(const Disk& disk, const std::string& original, const std::string& migrated, const std::string& when) {
+// open() must work on this disk, and leave one of these configurations as a whole.
+Config opens_as(const Disk& disk, const std::set<Config>& allowed, const std::string& when) {
   SimFs fs(disk);
   ConfigStore store(fs, kName);
   require_status(store.open(), Status::kOk, when + ", the next open()");
-  holds(fs.now(), kName, migrated, when + ", after the next open()");
-  holds(fs.now(), kBackup, original, when + ", after the next open()");
+  Disk now = fs.now();
+  no_temporaries(now, when + ", after the next open()");
+  const Config got = {now[kName], now[kLimits]};
+  if (!allowed.contains(got)) {
+    bool main = false, limits = false;
+    for (const Config& c : allowed) main = main || c.main == got.main, limits = limits || c.limits == got.limits;
+    fail(when + ", after the next open(): " + show(now, kName) + " and " + show(now, kLimits) +
+         (main && limits ? ", which don't belong together" : ", which is not one of the configurations it can be"));
+  }
+  return got;
+}
+
+// open() must work on this disk and finish the migration.
+void recovers(const Disk& disk, const Migration& m, const std::string& when) {
+  SimFs fs(disk);
+  ConfigStore store(fs, kName);
+  require_status(store.open(), Status::kOk, when + ", the next open()");
+  holds(fs.now(), kName, m.migrated.main, when + ", after the next open()");
+  holds(fs.now(), kLimits, m.migrated.limits, when + ", after the next open()");
+  holds(fs.now(), kBackup, m.original, when + ", after the next open()");
   no_temporaries(fs.now(), when + ", after the next open()");
+}
+
+// Rule 4 for save(): each file holds its old or its new contents, and the backup stays.
+void save_rules(const Disk& disk, const std::set<Config>& allowed, const std::string& backup, const std::string& when) {
+  const auto one_of = [&](const std::string& name, std::string Config::*part) {
+    const auto it = disk.find(name);
+    for (const Config& c : allowed) {
+      if (it != disk.end() && it->second == c.*part) return;
+    }
+    fail(when + ": " + show(disk, name) + ", which is neither the old contents nor the new ones");
+  };
+  one_of(kName, &Config::main);
+  one_of(kLimits, &Config::limits);
+  holds(disk, kBackup, backup, when);
 }
 
 void migrates_v1() {
@@ -306,6 +364,8 @@ void migrates_v1() {
   require(ConfigStore::kVersion == 3, "kVersion must be 3");
   require_status(store.open(), Status::kOk, "open() of a version 1 file");
   holds(fs.now(), kName, kV1Migrated, "after open()");
+  holds(fs.now(), kLimits, kV1Limits, "after open()");
+  require(store.get("limit.force") == "80" && store.get("limit.door") == "shut=1" && store.get("limits") == "2", "get() of the limits");
   require(store.get("speed_um_s") == "430000" && store.get("timeout_ms") == "7000" && !store.get("speed") && !store.get("speed_mm_s"),
           "get() after migrating version 1");
   require(store.get("note") == "a=b #1", "get() of a value that contains =");
@@ -316,11 +376,13 @@ void migrates_v2() {
   ConfigStore store(fs, kName);
   require_status(store.open(), Status::kOk, "open() of a version 2 file");
   holds(fs.now(), kName, kV2Migrated, "after open()");
+  holds(fs.now(), kLimits, kNoLimits, "after open() of a file without limits");
   require(store.get("speed_um_s") == "75000" && store.get("timeout_ms") == "1250" && store.get("zone") == "", "get() after migrating version 2");
-  SimFs none({{kName, "version=2\ncolor=red\n"}});
+  SimFs none({{kName, "version=2\ncolor=red\n"}, {kLimits, "left over from a rollback"}});
   ConfigStore other(none, kName);
   require_status(other.open(), Status::kOk, "open() of a version 2 file without speed and timeout");
   holds(none.now(), kName, "version=3\ncolor=red\n", "settings that are missing stay missing");
+  holds(none.now(), kLimits, kNoLimits, "a limits file next to a version 2 file means nothing");
 }
 
 void large_values() {
@@ -332,7 +394,7 @@ void large_values() {
   ConfigStore store2(fs2, kName);
   require_status(store2.open(), Status::kOk, "open() with the largest version 2 speed");
   holds(fs2.now(), kName, "version=3\nspeed_um_s=4294967295000\n", "after open()");
-  SimFs fs3({{kName, "version=3\ntimeout_ms=4294967295000\n"}});
+  SimFs fs3({{kName, "version=3\ntimeout_ms=4294967295000\n"}, {kLimits, kNoLimits}});
   ConfigStore store3(fs3, kName);
   require_status(store3.open(), Status::kOk, "open() of a version 3 file with a large timeout");
 }
@@ -344,6 +406,7 @@ void backup_is_the_original() {
     require_status(store.open(), Status::kOk, "open() with an old backup");
     holds(fs.now(), kBackup, original, "after open()");
     store.set("zone", "9");
+    store.set("limit.speed", "3");
     require_status(store.save(), Status::kOk, "save()");
     holds(fs.now(), kBackup, original, "after save()");
     ConfigStore again(fs, kName);
@@ -354,7 +417,7 @@ void backup_is_the_original() {
 }
 
 void current_file_is_not_rewritten() {
-  SimFs fs({{kName, kV2Migrated}});
+  SimFs fs({{kName, kV2Migrated}, {kLimits, kV1Limits}});
   ConfigStore store(fs, kName);
   require_status(store.open(), Status::kOk, "open() of a version 3 file");
   for (const std::string& op : fs.log) {
@@ -382,6 +445,16 @@ void bad_files_are_not_touched() {
     require_status(store.open(), want, "open() of " + show(text));
     require(fs.now() == before, "open() changed files although it returned " + name_of(want) + " for " + show(text));
   }
+  const std::vector<std::string> bad_limits = {"", "version=3", "version=2\nlimit.force=1\n", "version=4\n", "limit.force=1\n", "version=3\nlimit\n"};
+  for (std::size_t i = 0; i <= bad_limits.size(); ++i) {
+    Disk before = {{kName, kV2Migrated}, {kBackup, kV2}};
+    if (i < bad_limits.size()) before[kLimits] = bad_limits[i];
+    SimFs fs(before);
+    ConfigStore store(fs, kName);
+    const std::string what = i < bad_limits.size() ? "limits " + show(bad_limits[i]) : "no limits file";
+    require_status(store.open(), Status::kCorrupt, "open() of a version 3 file with " + what);
+    require(fs.now() == before, "open() changed files although it returned kCorrupt for " + what);
+  }
   SimFs empty;
   ConfigStore store(empty, kName);
   require_status(store.open(), Status::kNotFound, "open() without a file");
@@ -394,18 +467,21 @@ void short_writes() {
   require_status(store.open(), Status::kOk, "open() when each write takes 5 bytes");
   holds(fs.now(), kName, kV1Migrated, "after open()");
   holds(fs.now(), kBackup, kV1, "after open()");
+  holds(fs.now(), kLimits, kV1Limits, "after open()");
   store.set("note", std::string(50, 'n'));
+  store.set("limit.note", std::string(50, 'l'));
   require_status(store.save(), Status::kOk, "save() when each write takes 5 bytes");
   ConfigStore again(fs, kName);
   require_status(again.open(), Status::kOk, "open() of the saved file");
-  require(again.get("note") == std::string(50, 'n'), "save() lost data when each write takes 5 bytes");
+  require(again.get("note") == std::string(50, 'n') && again.get("limit.note") == std::string(50, 'l'), "save() lost data when each write takes 5 bytes");
 }
 
 void temporary_files() {
-  const Disk others = {{"press.cfg2.new.tmp", "a"}, {"other.cfg", "b"}, {"press.tmp", "c"}, {"press.cfg.notes", "d"}, {"xpress.cfg.a.tmp", "e"}};
+  const Disk others = {{"press.cfg2.new.tmp", "a"}, {"other.cfg", "b"}, {"press.tmp", "c"}, {"press.cfg.notes", "d"}, {"press.cfg2.limits", "f"}, {"xpress.cfg.a.tmp", "e"}};
   for (const std::string& text : {kV1, kV2Migrated}) {
     Disk disk = others;
     disk[kName] = text;
+    if (text == kV2Migrated) disk[kLimits] = kNoLimits;
     disk[kName + ".tmp"] = "half";
     disk[kName + ".bak.tmp"] = std::string(500, 'h');
     disk[kName + ".17.tmp"] = "";
@@ -423,38 +499,40 @@ void temporary_files() {
 }
 
 void power_failure_during_open() {
-  const Disk old_backup = {{kBackup, "version=1\nolder=1\n"}, {kName + ".tmp", "version=3\nha"}};
+  const Disk old_files = {{kBackup, "version=1\nolder=1\n"}, {kName + ".tmp", "version=3\nha"}, {kLimits, "version=3\nlimit.old=1\n"}};
   for (const bool with_old : {false, true}) {
-    for (const auto& [original, migrated] : {std::pair{kV1, kV1Migrated}, std::pair{kV2, kV2Migrated}}) {
-      Disk disk = with_old ? old_backup : Disk{};
-      disk[kName] = original;
+    for (const Migration& m : {kFromV1, kFromV2}) {
+      Disk disk = with_old ? old_files : Disk{};
+      disk[kName] = m.original;
       SimFs fs(disk);
       fs.record = true;
       ConfigStore store(fs, kName);
       require_status(store.open(), Status::kOk, "open()");
       for (const Disk& state : fs.crash_states) {
-        migration_rules(state, original, migrated, "power failure during open()");
-        recovers(state, original, migrated, "power failure during open()");
+        migration_rules(state, m, "power failure during open()", "version=3\nlimit.old=1\n");
+        recovers(state, m, "power failure during open()");
       }
     }
   }
 }
 
 void power_failure_during_recovery() {
-  SimFs fs({{kName, kV1}, {kBackup, "version=1\nolder=1\n"}});
+  const Migration& m = kFromV1;
+  SimFs fs({{kName, m.original}, {kBackup, "version=1\nolder=1\n"}});
   fs.record = true;
-  fs.largest_write = 40;
   ConfigStore store(fs, kName);
   require_status(store.open(), Status::kOk, "open()");
+  std::set<Disk> seconds;
   for (const Disk& first : fs.crash_states) {
     SimFs second(first);
     second.record = true;
     ConfigStore again(second, kName);
     require_status(again.open(), Status::kOk, "open() after a power failure");
-    for (const Disk& state : second.crash_states) {
-      migration_rules(state, kV1, kV1Migrated, "second power failure, while open() recovers");
-      recovers(state, kV1, kV1Migrated, "second power failure, while open() recovers");
-    }
+    seconds.merge(second.crash_states);
+  }
+  for (const Disk& state : seconds) {
+    migration_rules(state, m, "second power failure, while open() recovers");
+    recovers(state, m, "second power failure, while open() recovers");
   }
 }
 
@@ -464,30 +542,83 @@ void open_is_on_the_disk() {
   require_status(store.open(), Status::kOk, "open()");
   for (const Disk& state : fs.possible()) {
     holds(state, kName, kV1Migrated, "power failure after open() returned kOk");
+    holds(state, kLimits, kV1Limits, "power failure after open() returned kOk");
     holds(state, kBackup, kV1, "power failure after open() returned kOk");
+    opens_as(state, {kFromV1.migrated}, "power failure after open() returned kOk");
+  }
+}
+
+// Three configurations that a store saves one after the other.
+std::vector<Config> saved_configs() {
+  std::vector<Config> c = {kFromV1.migrated};
+  c.push_back({c[0].main + "shift=late\n", c[0].limits + "limit.shift=2\n"});
+  c.push_back({c[0].main + "shift=early\n", c[0].limits + "limit.shift=1\n"});
+  return c;
+}
+void set_shift(ConfigStore& store, int which) {
+  store.set("shift", which == 1 ? "late" : "early");
+  store.set("limit.shift", which == 1 ? "2" : "1");
+}
+
+void save_writes_both_files() {
+  const auto configs = saved_configs();
+  SimFs fs(disk_of(configs[0], kV1));
+  ConfigStore store(fs, kName);
+  require_status(store.open(), Status::kOk, "open()");
+  for (int i = 1; i <= 2; ++i) {
+    set_shift(store, i);
+    require_status(store.save(), Status::kOk, "save()");
+    holds(fs.now(), kName, configs[i].main, "after save()");
+    holds(fs.now(), kLimits, configs[i].limits, "after save()");
+    for (const Disk& state : fs.possible()) {
+      const std::string when = "power failure after save() returned kOk";
+      save_rules(state, {configs[i]}, kV1, when);
+      opens_as(state, {configs[i]}, when);
+    }
   }
 }
 
 void power_failure_during_save() {
-  const std::string saved = kV2Migrated + "shift=late\n";
-  SimFs fs({{kName, kV2Migrated}, {kBackup, kV2}});
+  const auto configs = saved_configs();
+  SimFs fs(disk_of(configs[0], kV1));
   ConfigStore store(fs, kName);
   require_status(store.open(), Status::kOk, "open()");
-  store.set("shift", "late");
+  fs.record = true;
+  for (int i = 1; i <= 2; ++i) {
+    set_shift(store, i);
+    fs.crash_states.clear();
+    require_status(store.save(), Status::kOk, "save()");
+    const std::string when = "power failure during save() number " + std::to_string(i);
+    for (const Disk& state : fs.crash_states) {
+      save_rules(state, {configs[i - 1], configs[i]}, kV1, when);
+      opens_as(state, {configs[i - 1], configs[i]}, when);
+    }
+  }
+}
+
+void power_failure_while_recovering_a_save() {
+  const auto configs = saved_configs();
+  SimFs fs(disk_of(configs[0], kV1));
+  ConfigStore store(fs, kName);
+  require_status(store.open(), Status::kOk, "open()");
+  set_shift(store, 1);
   fs.record = true;
   require_status(store.save(), Status::kOk, "save()");
-  for (const Disk& state : fs.crash_states) {
-    const auto it = state.find(kName);
-    if (it == state.end() || (it->second != kV2Migrated && it->second != saved)) {
-      fail("power failure during save(): " + show(state, kName) + ", which is neither the old settings nor the new ones");
-    }
-    holds(state, kBackup, kV2, "power failure during save()");
-    SimFs after(state);
-    ConfigStore again(after, kName);
+  std::set<Disk> seconds;
+  for (const Disk& first : fs.crash_states) {
+    SimFs second(first);
+    second.record = true;
+    ConfigStore again(second, kName);
     require_status(again.open(), Status::kOk, "open() after a power failure during save()");
-    no_temporaries(after.now(), "after open()");
+    Disk now = second.now();
+    const Config got = {now[kName], now[kLimits]};
+    for (const Disk& state : second.possible()) opens_as(state, {got}, "second power failure, after open() recovered from the first");
+    seconds.merge(second.crash_states);
   }
-  for (const Disk& state : fs.possible()) holds(state, kName, saved, "power failure after save() returned kOk");
+  for (const Disk& state : seconds) {
+    save_rules(state, {configs[0], configs[1]}, kV1, "second power failure, while open() recovers a save()");
+    opens_as(state, {configs[0], configs[1]}, "second power failure, while open() recovers a save()");
+  }
 }
 
 void rollback_restores() {
@@ -503,25 +634,168 @@ void rollback_restores() {
   require_status(store.rollback(), Status::kOk, "rollback()");
   holds(fs.now(), kName, kV1, "after rollback()");
   require(!fs.now().contains(kBackup), "the backup is still there after rollback()");
+  require(!fs.now().contains(kLimits), "the limits file is still there after rollback()");
   for (const Disk& state : fs.possible()) {
     holds(state, kName, kV1, "power failure after rollback() returned kOk");
     require(!state.contains(kBackup), "power failure after rollback() returned kOk: the backup is back");
+    require(!state.contains(kLimits), "power failure after rollback() returned kOk: the limits file is back");
+    recovers(state, kFromV1, "power failure after rollback() returned kOk");
   }
   require_status(store.rollback(), Status::kNotFound, "a second rollback()");
   holds(fs.now(), kName, kV1, "after a second rollback()");
   require_status(store.open(), Status::kOk, "open() after rollback()");
   holds(fs.now(), kName, kV1Migrated, "migrated again after rollback()");
+  holds(fs.now(), kLimits, kV1Limits, "migrated again after rollback()");
   holds(fs.now(), kBackup, kV1, "migrated again after rollback()");
 }
 
+// rollback() on this disk, with every power failure during and after it.
+// `before` are the configurations that the disk can stand for.
+void rolls_back(const Disk& disk, const std::set<Config>& before, const std::string& when) {
+  SimFs fs(disk);
+  fs.record = true;
+  ConfigStore store(fs, kName);
+  const Status status = store.rollback();
+  if (!disk.contains(kBackup)) {
+    require_status(status, Status::kNotFound, when + ", then rollback() without a backup");
+    require(fs.now() == disk, when + ", then rollback() without a backup changed files");
+    return;
+  }
+  require_status(status, Status::kOk, when + ", then rollback()");
+  holds(fs.now(), kName, kV1, when + ", then rollback()");
+  require(!fs.now().contains(kBackup) && !fs.now().contains(kLimits), when + ", then rollback(): the backup or the limits file is still there");
+  for (const Disk& state : fs.possible()) {
+    holds(state, kName, kV1, when + ", then rollback(), then a power failure");
+    recovers(state, kFromV1, when + ", then rollback(), then a power failure");
+  }
+  std::set<Config> allowed = before;
+  allowed.insert(kFromV1.migrated);
+  for (const Disk& state : fs.crash_states) opens_as(state, allowed, when + ", then a power failure during rollback()");
+}
+
 void power_failure_during_rollback() {
-  SimFs fs({{kName, kV1Migrated}, {kBackup, kV1}});
+  SimFs fs(disk_of(kFromV1.migrated, kV1));
   fs.record = true;
   ConfigStore store(fs, kName);
   require_status(store.rollback(), Status::kOk, "rollback()");
   for (const Disk& state : fs.crash_states) {
-    migration_rules(state, kV1, kV1Migrated, "power failure during rollback()");
-    recovers(state, kV1, kV1Migrated, "power failure during rollback()");
+    migration_rules(state, kFromV1, "power failure during rollback()");
+    recovers(state, kFromV1, "power failure during rollback()");
+  }
+}
+
+void rollback_after_a_power_failure() {
+  {
+    SimFs fs({{kName, kV1}});
+    fs.record = true;
+    ConfigStore store(fs, kName);
+    require_status(store.open(), Status::kOk, "open()");
+    for (const Disk& state : fs.crash_states) rolls_back(state, {}, "power failure during open()");
+  }
+  const auto configs = saved_configs();
+  SimFs fs(disk_of(configs[0], kV1));
+  ConfigStore store(fs, kName);
+  require_status(store.open(), Status::kOk, "open()");
+  set_shift(store, 1);
+  fs.record = true;
+  require_status(store.save(), Status::kOk, "save()");
+  for (const Disk& state : fs.crash_states) rolls_back(state, {configs[0], configs[1]}, "power failure during save()");
+}
+
+void rollback_after_a_failed_save() {
+  const auto configs = saved_configs();
+  for (long i = 0;; ++i) {
+    SimFs fs(disk_of(configs[0], kV1));
+    ConfigStore store(fs, kName);
+    require_status(store.open(), Status::kOk, "open()");
+    set_shift(store, 1);
+    const long first = fs.operations;
+    const std::size_t logged = fs.log.size();
+    fs.fail_at = first + i;
+    (void)store.save();
+    if (fs.operations <= first + i) return;
+    fs.fail_at = -1;
+    const std::string when = "save() when \"" + fs.log[logged + static_cast<std::size_t>(i)] + "\" fails, then rollback()";
+    require_status(store.rollback(), Status::kOk, when);
+    holds(fs.now(), kName, kV1, when);
+    for (const Disk& state : fs.possible()) recovers(state, kFromV1, when + ", then a power failure");
+    recovers(fs.now(), kFromV1, when);
+  }
+}
+
+// Calls, errors and power failures in random order, on one disk.
+void random_histories() {
+  for (unsigned seed = 1; seed <= 250; ++seed) {
+    std::mt19937 rng(seed * 6151u);
+    const auto pick = [&](int n) { return static_cast<int>(rng() % static_cast<unsigned>(n)); };
+    const std::string start = "seed " + std::to_string(seed) + ": ";
+    auto fs = std::make_unique<SimFs>(Disk{{kName, kV1}});
+    auto store = std::make_unique<ConfigStore>(*fs, kName);
+    require_status(store->open(), Status::kOk, start + "open()");
+    Config current = kFromV1.migrated;
+    int value = 0;
+    std::string history;
+    for (int step = 0; step < 12; ++step) {
+      // Up to three saves or rollbacks, which can fail; then open(), maybe after a power failure.
+      std::set<Config> allowed = {current};
+      bool gone = false;  // after rollback()
+      const int calls = 1 + pick(3);
+      for (int i = 0; i < calls && !gone; ++i) {
+        const bool save = pick(4) != 0;
+        Config next = kFromV1.migrated;
+        if (save) {
+          ++value;
+          store->set("shift", std::to_string(value));
+          store->set("limit.shift", std::to_string(value));
+          next.main += "shift=" + std::to_string(value) + "\n";
+          next.limits += "limit.shift=" + std::to_string(value) + "\n";
+        }
+        if (pick(2) == 0) fs->fail_at = fs->operations + pick(16);
+        fs->crash_states.clear();
+        fs->record = i + 1 == calls && pick(2) == 0;
+        const Status status = save ? store->save() : store->rollback();
+        fs->fail_at = -1;
+        history += save ? " save" : " rollback";
+        history += status == Status::kOk ? "," : status == Status::kIoError ? " (fails)," : " (other),";
+        require(status == Status::kOk || status == Status::kIoError, start + "a call returned " + name_of(status) + ", after" + history);
+        const std::set<Config> before = allowed;
+        if (status == Status::kOk) allowed.clear();
+        allowed.insert(next);
+        gone = !save;
+        if (fs->record && !fs->crash_states.empty()) {
+          allowed.insert(before.begin(), before.end());
+          auto state = fs->crash_states.begin();
+          std::advance(state, pick(static_cast<int>(fs->crash_states.size())));
+          fs = std::make_unique<SimFs>(Disk(*state));
+          history += " power failure during it,";
+          break;
+        }
+      }
+      if (pick(3) == 0) {
+        const auto states = fs->possible();
+        auto state = states.begin();
+        std::advance(state, pick(static_cast<int>(states.size())));
+        fs = std::make_unique<SimFs>(Disk(*state));
+        history += " power failure,";
+      }
+      if (pick(3) == 0) {
+        // open() that fails or is interrupted changes nothing about what is allowed.
+        ConfigStore interrupted(*fs, kName);
+        fs->fail_at = fs->operations + pick(12);
+        (void)interrupted.open();
+        fs->fail_at = -1;
+        history += " open (with an error),";
+      }
+      store = std::make_unique<ConfigStore>(*fs, kName);
+      history += " open;";
+      const std::string when = start + "after" + history;
+      require_status(store->open(), Status::kOk, when);
+      Disk now = fs->now();
+      no_temporaries(now, when);
+      current = {now[kName], now[kLimits]};
+      if (!allowed.contains(current)) fail(when + " wrong configuration: " + show(now, kLimits) + " with " + show(current.main.substr(kV1Migrated.size() - 6)));
+      holds(now, kBackup, kV1, when);
+    }
   }
 }
 
@@ -566,9 +840,10 @@ void errors_during_open() {
     Disk disk = extra;
     disk[kName] = kV1;
     with_each_failure(
-        disk, nothing, open, [](const Disk& d, const std::string& when) { migration_rules(d, kV1, kV1Migrated, when); },
+        disk, nothing, open, [](const Disk& d, const std::string& when) { migration_rules(d, kFromV1, when); recovers(d, kFromV1, when); },
         [](const Disk& d, const std::string& when) {
           holds(d, kName, kV1Migrated, when);
+          holds(d, kLimits, kV1Limits, when);
           holds(d, kBackup, kV1, when);
         },
         "open()");
@@ -576,55 +851,68 @@ void errors_during_open() {
 }
 
 void errors_during_save() {
-  const std::string saved = kV1Migrated + "shift=late\n";
+  const auto configs = saved_configs();
   with_each_failure(
-      {{kName, kV1Migrated}, {kBackup, kV1}},
+      disk_of(configs[0], kV1),
       [](ConfigStore& s) {
         const Status status = s.open();
-        s.set("shift", "late");
+        set_shift(s, 1);
         return status;
       },
       [](ConfigStore& s) { return s.save(); },
       [&](const Disk& d, const std::string& when) {
-        const auto it = d.find(kName);
-        if (it == d.end() || (it->second != kV1Migrated && it->second != saved)) {
-          fail(when + ": " + show(d, kName) + ", which is neither the old settings nor the new ones");
-        }
-        holds(d, kBackup, kV1, when);
+        save_rules(d, {configs[0], configs[1]}, kV1, when);
+        opens_as(d, {configs[0], configs[1]}, when);
       },
-      [&](const Disk& d, const std::string& when) { holds(d, kName, saved, when); }, "save()");
+      [&](const Disk& d, const std::string& when) {
+        save_rules(d, {configs[1]}, kV1, when);
+        opens_as(d, {configs[1]}, when);
+      },
+      "save()");
 }
 
 void errors_during_rollback() {
   with_each_failure(
-      {{kName, kV1Migrated}, {kBackup, kV1}}, [](ConfigStore&) { return Status::kOk; }, [](ConfigStore& s) { return s.rollback(); },
-      [](const Disk& d, const std::string& when) { migration_rules(d, kV1, kV1Migrated, when); },
-      [](const Disk& d, const std::string& when) { holds(d, kName, kV1, when); require(!d.contains(kBackup), when + ": the backup is still there"); }, "rollback()");
+      disk_of(kFromV1.migrated, kV1), [](ConfigStore&) { return Status::kOk; }, [](ConfigStore& s) { return s.rollback(); },
+      [](const Disk& d, const std::string& when) { migration_rules(d, kFromV1, when); recovers(d, kFromV1, when); },
+      [](const Disk& d, const std::string& when) {
+        holds(d, kName, kV1, when);
+        require(!d.contains(kBackup), when + ": the backup is still there");
+        recovers(d, kFromV1, when);
+      },
+      "rollback()");
 }
 
 void full_disk() {
-  for (std::size_t space = 0; space < kV1.size() + kV1Migrated.size() + 10000; space += space < kV1.size() + kV1Migrated.size() ? 9 : 5000) {
+  const std::size_t least = kV1.size() + kV1Migrated.size() + kV1Limits.size();
+  for (std::size_t space = 0; space < least + 10000; space += space < least ? 9 : 5000) {
     SimFs fs({{kName, kV1}});
     fs.space = space;
     fs.record = true;
     ConfigStore store(fs, kName);
     const std::string when = "open() with " + std::to_string(space) + " bytes left on the disk";
     const Status status = store.open();
-    if (space < kV1.size() + kV1Migrated.size()) require_status(status, Status::kIoError, when);
-    if (space > kV1.size() + kV1Migrated.size() + 4000) require_status(status, Status::kOk, when);
-    migration_rules(fs.now(), kV1, kV1Migrated, when);
-    for (const Disk& state : fs.crash_states) migration_rules(state, kV1, kV1Migrated, when + ", then a power failure");
+    if (space < least) require_status(status, Status::kIoError, when);
+    if (space > least + 4000) require_status(status, Status::kOk, when);
+    migration_rules(fs.now(), kFromV1, when);
+    for (const Disk& state : fs.crash_states) migration_rules(state, kFromV1, when + ", then a power failure");
   }
-  SimFs fs({{kName, kV2Migrated}});
-  ConfigStore store(fs, kName);
-  require_status(store.open(), Status::kOk, "open()");
-  store.set("shift", "late");
-  fs.space = 20;
-  require_status(store.save(), Status::kIoError, "save() on a full disk");
-  holds(fs.now(), kName, kV2Migrated, "after save() on a full disk");
-  fs.space = 10000;
-  require_status(store.save(), Status::kOk, "save() after making room");
-  holds(fs.now(), kName, kV2Migrated + "shift=late\n", "after making room");
+  const auto configs = saved_configs();
+  for (std::size_t space = 0; space < 2 * configs[1].main.size(); space += 11) {
+    SimFs fs(disk_of(configs[0], kV1));
+    ConfigStore store(fs, kName);
+    require_status(store.open(), Status::kOk, "open()");
+    set_shift(store, 1);
+    fs.space = space;
+    const std::string when = "save() with " + std::to_string(space) + " bytes left on the disk";
+    const Status status = store.save();
+    if (space < configs[1].main.size()) require_status(status, Status::kIoError, when);
+    save_rules(fs.now(), {configs[0], configs[1]}, kV1, when);
+    opens_as(fs.now(), {configs[0], configs[1]}, when);
+    fs.space = 10000;
+    require_status(store.save(), Status::kOk, when + ", then after making room");
+    save_rules(fs.now(), {configs[1]}, kV1, when + ", then after making room");
+  }
 }
 
 const std::vector<std::pair<std::string, void (*)()>> kChecks = {
@@ -639,13 +927,18 @@ const std::vector<std::pair<std::string, void (*)()>> kChecks = {
     {"power_failure_during_open", power_failure_during_open},
     {"power_failure_during_recovery", power_failure_during_recovery},
     {"open_is_on_the_disk", open_is_on_the_disk},
+    {"save_writes_both_files", save_writes_both_files},
     {"power_failure_during_save", power_failure_during_save},
+    {"power_failure_while_recovering_a_save", power_failure_while_recovering_a_save},
     {"rollback_restores", rollback_restores},
     {"power_failure_during_rollback", power_failure_during_rollback},
+    {"rollback_after_a_power_failure", rollback_after_a_power_failure},
+    {"rollback_after_a_failed_save", rollback_after_a_failed_save},
     {"errors_during_open", errors_during_open},
     {"errors_during_save", errors_during_save},
     {"errors_during_rollback", errors_during_rollback},
     {"full_disk", full_disk},
+    {"random_histories", random_histories},
 };
 
 }  // namespace

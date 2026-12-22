@@ -5,6 +5,7 @@
 #include <list>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -54,20 +55,27 @@ class KvCache {
   // Blocks that no sequence uses but that are still in the prefix cache.
   std::size_t idle_blocks() const { return idle_.size(); }
 
+  // Blocks that hold nothing any more but that an unfinished copy still needs.
+  std::size_t held_blocks() const { return held_; }
+
+  // Called by the runtime when the device has finished a copy.
+  void on_copy_finished(CopyId copy);
+
   // Whether the block is in the prefix cache, in use or idle.
   bool is_cached(BlockId block) const { return blocks_.at(block).cached; }
 
  private:
   struct Block {
     std::size_t users = 0;  // sequences that use it
-    std::uint64_t last_use = 0;
     bool cached = false;
-    // What the block holds. Set only while it is cached. `previous` is the
-    // cached block before it. It can't be evicted first: every sequence that
-    // uses a block uses the ones before it too, so they go idle later.
-    std::optional<BlockId> previous;
+    std::uint64_t last_use = 0;
+    // The hash up to the end of this block, set once it is full, and the tokens
+    // up to there, set only while it is cached. This is no link to the block before
+    // it, because that one can be evicted first, when a copy still needs this one.
     std::uint64_t hash = 0;
-    std::vector<Token> tokens;
+    std::vector<Token> prefix;
+    // For each unfinished copy from or to this block, how many tokens it copies.
+    std::multiset<std::size_t> copies;
     std::list<BlockId>::iterator idle_position;  // valid only while idle
   };
 
@@ -76,9 +84,16 @@ class KvCache {
     std::vector<Token> tokens;
   };
 
-  std::uint64_t hash_after(std::optional<BlockId> previous, std::span<const Token> tokens) const;
-  std::optional<BlockId> find_cached(std::optional<BlockId> previous, std::span<const Token> tokens) const;
+  struct Copy {
+    BlockId to;
+    BlockId from;
+    std::size_t count;
+  };
+
+  std::optional<BlockId> find_cached(std::uint64_t hash, std::span<const Token> prefix) const;
   std::vector<BlockId> cached_prefix(std::span<const Token> prompt) const;
+  bool can_write(BlockId block, std::size_t offset) const;
+  std::size_t available(std::span<const BlockId> reused) const;
   BlockId take_block();
   void use(BlockId block);
   void let_go(BlockId block);
@@ -91,6 +106,8 @@ class KvCache {
   std::vector<Block> blocks_;
   std::vector<BlockId> free_;
   std::list<BlockId> idle_;  // the block that has been idle the longest is first
+  std::size_t held_ = 0;
+  std::map<CopyId, Copy> unfinished_;
   std::unordered_multimap<std::uint64_t, BlockId> cache_;
   std::map<SeqId, Sequence> sequences_;
   SeqId next_seq_ = 1;

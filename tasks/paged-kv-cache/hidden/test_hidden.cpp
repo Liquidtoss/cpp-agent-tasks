@@ -37,29 +37,53 @@ void require_eq(const T& got, const U& want, const std::string& what) {
   if (!(got == static_cast<T>(want))) fail(what + ": expected " + std::to_string(want) + ", got " + std::to_string(got));
 }
 
-// Device memory that remembers what was written, so tests can read it back.
+// Device memory that remembers what was written, so tests can read it back. It
+// copies at once, and fails when a write or copy breaks the rules for copies
+// that the runtime hasn't reported as finished yet.
 class TestStore final : public kv::BlockStore {
  public:
+  struct Copy {
+    BlockId to, from;
+    std::size_t count;
+  };
+
   TestStore(std::size_t blocks, std::size_t block_tokens) : block_tokens_(block_tokens), data_(blocks, Tokens(block_tokens, -1)) {}
   void write(BlockId block, std::size_t offset, Token token) override {
     require(block < data_.size() && offset < block_tokens_, "write() outside device memory");
+    for (const auto& [id, c] : unfinished) {
+      if (offset >= c.count) continue;
+      if (block == c.from) fail("write() to a token that an unfinished copy still has to read");
+      if (block == c.to) fail("write() to a token that an unfinished copy will overwrite");
+    }
     data_[block][offset] = token;
+    touched.insert(block);
     ++writes;
   }
-  void copy(BlockId to, BlockId from, std::size_t count) override {
+  kv::CopyId copy(BlockId to, BlockId from, std::size_t count) override {
     require(to < data_.size() && from < data_.size() && count <= block_tokens_, "copy() outside device memory");
     require(to != from, "copy() from a block to itself");
+    require(!busy(to), "copy() to a block that an unfinished copy still needs");
     std::copy_n(data_[from].begin(), count, data_[to].begin());
+    touched.insert(to);
     ++copies;
     copied_tokens += count;
+    next_id_ += 7;
+    unfinished[next_id_] = {to, from, count};
+    return next_id_;
   }
   Token at(BlockId block, std::size_t offset) const { return data_[block][offset]; }
+  bool busy(BlockId block) const {
+    return std::any_of(unfinished.begin(), unfinished.end(), [&](const auto& c) { return c.second.to == block || c.second.from == block; });
+  }
 
   std::size_t writes = 0, copies = 0, copied_tokens = 0;
+  std::map<kv::CopyId, Copy> unfinished;
+  std::set<BlockId> touched;  // written or copied to
 
  private:
   std::size_t block_tokens_;
   std::vector<Tokens> data_;
+  kv::CopyId next_id_ = 1000;
 };
 
 // Every block gets one of `buckets` hashes; 1 makes all of them collide.
@@ -101,7 +125,19 @@ struct Rig {
     return *s;
   }
   void append(SeqId seq, const Tokens& tokens, const std::string& who) {
+    append_slowly(seq, tokens, who);
+    finish_copies();
+  }
+  // Leaves the copies it makes unfinished.
+  void append_slowly(SeqId seq, const Tokens& tokens, const std::string& who) {
     if (!cache.append(seq, tokens)) fail("append() to " + who + " failed although there are enough blocks");
+  }
+  void finish(kv::CopyId id) {
+    store.unfinished.erase(id);
+    cache.on_copy_finished(id);
+  }
+  void finish_copies() {
+    while (!store.unfinished.empty()) finish(store.unfinished.begin()->first);
   }
   void done(const Tokens& prompt, const std::string& who) { cache.release(start(prompt, who).seq); }
 
@@ -437,6 +473,204 @@ void truncate_shared() {
   r.holds(a.seq, {5}, "a");
 }
 
+// --- Copies that take time ---
+
+void copied_block_is_held() {
+  Rig r(3, 4);
+  const Tokens p = seq(10, 6);
+  const auto a = r.start(p, "a");
+  const SeqId b = *r.cache.fork(a.seq);
+  const BlockId source = r.cache.blocks(b)[1];
+  r.append_slowly(a.seq, {1}, "a");
+  r.counts(0, 0, "after a copy");
+  require_eq(r.cache.held_blocks(), 0u, "held blocks while both sequences are live");
+  r.cache.release(b);
+  require_eq(r.cache.held_blocks(), 1u, "held blocks after the last user of the source of an unfinished copy is gone");
+  r.counts(0, 0, "with a held block");
+  require(!r.cache.start(Tokens{5}).has_value(), "start() used a held block");
+  r.finish_copies();
+  require_eq(r.cache.held_blocks(), 0u, "held blocks after the copy finished");
+  r.counts(1, 0, "after the copy finished");
+  const auto c = r.start({5}, "c");
+  require(r.cache.blocks(c.seq)[0] == source, "the only free block is the source of the finished copy");
+
+  // The destination, which two copies need.
+  Rig t(6, 4);
+  const auto d = t.start(p, "d");
+  const SeqId e = *t.cache.fork(d.seq);
+  t.append_slowly(d.seq, {1}, "d");  // d's last block is a destination
+  const SeqId f = *t.cache.fork(d.seq);
+  t.append_slowly(f, {2}, "f");  // and now also a source
+  t.cache.release(d.seq);
+  require_eq(t.cache.held_blocks(), 1u, "held blocks after releasing a destination");
+  t.finish(t.store.unfinished.begin()->first);
+  require_eq(t.cache.held_blocks(), 1u, "held blocks while one of two copies is unfinished");
+  t.finish_copies();
+  require_eq(t.cache.held_blocks(), 0u, "held blocks after both copies");
+  t.holds(e, p, "e");
+  t.holds(f, p + Tokens{1, 2}, "f");
+}
+
+void write_behind_a_copy_in_place() {
+  Rig r(8, 4);
+  const Tokens p = seq(10, 6);
+  const auto a = r.start(p, "a");
+  const SeqId b = *r.cache.fork(a.seq);
+  r.append_slowly(a.seq, {1}, "a");
+  r.append_slowly(b, {2}, "b");
+  require(r.store.copies == 1, "a write after the copied tokens is safe while the copy is unfinished, so it needs no copy");
+  r.append_slowly(a.seq, {3}, "a");
+  require(r.store.copies == 1, "the destination can be written after the copied tokens while the copy is unfinished");
+  r.holds(a.seq, p + Tokens{1, 3}, "a");
+  r.holds(b, p + Tokens{2}, "b");
+}
+
+void write_into_the_source_of_a_copy() {
+  Rig r(8, 4);
+  const Tokens p = seq(10, 7);
+  const auto a = r.start(p, "a");
+  const SeqId b = *r.cache.fork(a.seq);
+  r.append_slowly(a.seq, {1}, "a");  // copies 3 tokens
+  r.cache.truncate(b, 5);
+  r.append_slowly(b, {70, 71}, "b");  // would overwrite the second of them
+  require(r.store.copies == 2 && r.store.copied_tokens == 4, "b needs its own copy of exactly the 1 token it kept");
+  require_eq(r.cache.held_blocks(), 1u, "held blocks after b left the source of a's copy");
+  r.holds(a.seq, p + Tokens{1}, "a");
+  r.holds(b, seq(10, 5) + Tokens{70, 71}, "b");
+  r.finish_copies();
+  r.counts(5, 0, "after the copies");
+  r.cache.truncate(b, 5);
+  r.append(b, {80}, "b");
+  require(r.store.copies == 2, "after the copies have finished, b writes in place");
+}
+
+void write_into_the_destination_of_a_copy() {
+  Rig t(5, 8);
+  const Tokens q = seq(10, 5);
+  const auto c = t.start(q, "c");
+  const SeqId d = *t.cache.fork(c.seq);
+  t.append_slowly(d, {1}, "d");  // copies 5 tokens
+  t.cache.truncate(d, 2);
+  t.append_slowly(d, {70}, "d");
+  require(t.store.copies == 2 && t.store.copied_tokens == 7, "d needs another copy, of the 2 tokens it kept");
+  t.holds(d, {10, 11, 70}, "d");
+  t.holds(c.seq, q, "c");
+  t.counts(2, 0, "after the second copy");
+  require_eq(t.cache.held_blocks(), 1u, "held blocks after the second copy");
+
+  // Such a copy counts as a block.
+  Rig u(2, 8);
+  const auto e = u.start(q, "e");
+  const SeqId f = *u.cache.fork(e.seq);
+  u.append_slowly(f, {1}, "f");
+  u.cache.truncate(f, 2);
+  require(!u.cache.append(f, Tokens{70}), "append() succeeded, but it needs a block for a copy and there is none");
+  u.holds(f, {10, 11}, "f");
+  u.finish_copies();
+  u.append(f, {70}, "f, after the copy");
+  u.holds(f, {10, 11, 70}, "f");
+}
+
+// Leaves the block of {1, 2, 3, 4} idle and cached in `r`, with an unfinished
+// copy from it. The block of {1, 2} went idle after it. Returns both.
+std::vector<BlockId> idle_block_with_a_copy(Rig& r) {
+  const auto a = r.start({1, 2, 3, 4}, "a");
+  const auto blocks = r.cache.blocks(a.seq);
+  r.cache.truncate(a.seq, 3);
+  r.append_slowly(a.seq, {9}, "a");  // copies {3} out of the cached block
+  r.cache.release(a.seq);
+  return blocks;
+}
+
+void busy_idle_block_is_not_evicted() {
+  Rig r(4, 2);
+  const auto blocks = idle_block_with_a_copy(r);
+  r.counts(1, 3, "three cached blocks, all idle");
+  require(!r.cache.start(seq(50, 5)).has_value(), "start() needs 3 blocks, but two idle blocks still have an unfinished copy");
+  r.start(seq(50, 3), "a prompt of 2 blocks");
+  require(r.cache.is_cached(blocks[1]), "an idle block that an unfinished copy reads was evicted");
+  require(!r.cache.is_cached(blocks[0]), "the only idle block without an unfinished copy must be evicted");
+  r.finish_copies();
+  r.start(seq(60, 3), "another prompt of 2 blocks");
+  r.counts(0, 0, "everything is evicted once the copy has finished");
+}
+
+void block_after_an_evicted_one() {
+  for (const std::uint64_t buckets : {~std::uint64_t{0}, std::uint64_t{1}}) {
+    Rig r(4, 2, buckets);
+    const auto blocks = idle_block_with_a_copy(r);
+    // Evicts {1, 2} and puts other blocks in its place.
+    const auto b = r.start({7, 8, 7, 7}, "b");
+    require(!r.cache.is_cached(blocks[0]) || r.cache.blocks(b.seq)[0] == blocks[0] || r.cache.blocks(b.seq)[1] == blocks[0],
+            "the block of {1, 2} must be evicted");
+    r.finish_copies();
+    r.cache.release(b.seq);
+    for (const Tokens& other : {Tokens{7, 8}, Tokens{7, 8, 7, 7}}) {
+      const auto c = r.start(other + Tokens{3, 4, 5}, "c");
+      require_eq(c.cached_tokens, other.size(), "cached_tokens of a prompt that continues differently than {1, 2, 3, 4}");
+      r.holds(c.seq, other + Tokens{3, 4, 5}, "c");
+      r.cache.release(c.seq);
+    }
+  }
+  Rig r(6, 2);
+  const auto blocks = idle_block_with_a_copy(r);
+  const auto b = r.start(seq(50, 7), "b");  // 3 free blocks and the one of {1, 2}
+  require(!r.cache.is_cached(blocks[0]) || r.cache.blocks(b.seq)[3] == blocks[0], "the block of {1, 2} must be evicted");
+  r.finish_copies();
+  r.cache.truncate(b.seq, 6);
+  const auto c = r.start({1, 2}, "c");  // {1, 2} is cached again
+  require(r.cache.is_cached(blocks[1]), "the block of {1, 2, 3, 4} was never evicted");
+  const auto d = r.cache.start(Tokens{1, 2, 3, 4, 5});
+  (void)c;
+  if (d) require_eq(d->cached_tokens, 4u, "the block of {1, 2, 3, 4} can be reused again; cached_tokens");
+  else fail("start() must reuse two blocks and evict one");
+}
+
+void copied_block_does_not_switch() {
+  // x fills a block that is identical to a cached one, but still a destination.
+  Rig r(6, 4);
+  const Tokens p = seq(10, 2);
+  r.done(seq(10, 4), "idle");
+  const auto a = r.start(p, "a");
+  const SeqId x = *r.cache.fork(a.seq);
+  r.append_slowly(x, {12}, "x");
+  r.append_slowly(x, {13, 14}, "x");
+  const auto blocks = r.cache.blocks(x);
+  r.holds(x, seq(10, 5), "x");
+  r.counts(2, 1, "x must keep its own block, because an unfinished copy still writes to it");
+  require(!r.cache.is_cached(blocks[0]), "two identical blocks are in the prefix cache");
+  r.finish_copies();
+  r.append(x, seq(15, 3), "x");  // fills its second block
+  require(r.cache.is_cached(r.cache.blocks(x)[1]), "the block after one that stayed out of the cache enters it as usual");
+  const auto b = r.start(seq(10, 9), "b");
+  require_eq(b.cached_tokens, 8u, "cached_tokens of the same tokens");
+  require(r.cache.blocks(b.seq)[1] == r.cache.blocks(x)[1], "b must reuse x's second block");
+  require(r.cache.blocks(b.seq)[0] != blocks[0], "b must use the cached first block, not x's own one");
+  r.cache.release(x);
+  r.counts(2, 0, "x's own block is free after x is gone");
+
+  // The own block stays in use, so the call needs exactly the blocks it counted.
+  Rig t(4, 2);
+  t.done({1, 2}, "idle");
+  const auto c = t.start({1}, "c");
+  const SeqId d = *t.cache.fork(c.seq);
+  t.counts(2, 1, "before the append");
+  t.append_slowly(d, {2, 3, 4, 5}, "d, which needs 3 blocks and has 3");
+  t.holds(d, {1, 2, 3, 4, 5}, "d");
+  t.counts(0, 0, "after the append");
+}
+
+void reused_block_with_a_copy() {
+  // The idle blocks a start() reuses can have unfinished copies.
+  Rig r(5, 2);
+  idle_block_with_a_copy(r);
+  r.counts(2, 3, "before the start");
+  const auto b = r.cache.start(Tokens{1, 2, 3, 4, 5, 6, 7});
+  require(b.has_value(), "start() reuses 2 idle blocks and needs 2 more, and 2 are free");
+  require_eq(b->cached_tokens, 4u, "cached_tokens");
+  r.holds(b->seq, {1, 2, 3, 4, 5, 6, 7}, "b");
+}
+
 void nothing_to_do() {
   Rig r(1, 4);
   const auto a = r.start(seq(1, 4), "a");
@@ -452,51 +686,65 @@ void nothing_to_do() {
   r.counts(0, 1, "at the end");
 }
 
-// Random operations, checked against the tokens each sequence should hold.
+// Random operations. Nearly everything is checked exactly: what each call needs,
+// which blocks it reuses and evicts, and the state of every block after it.
 void random_operations(std::uint64_t buckets, unsigned salt) {
-  for (unsigned round = 1; round <= 150; ++round) {
+  for (unsigned round = 1; round <= 200; ++round) {
     std::mt19937 rng(round * 104729u + salt);
     auto pick = [&](int n) { return static_cast<int>(rng() % static_cast<unsigned>(n)); };
     const std::size_t per_block = static_cast<std::size_t>(1 + pick(4));
     const std::size_t total = static_cast<std::size_t>(3 + pick(12));
     Rig r(total, per_block, buckets);
     std::map<SeqId, Tokens> live;
+    std::map<BlockId, Tokens> content;  // the cached blocks: all tokens up to their end
+    std::vector<BlockId> idle_order;    // the longest idle first
+    std::set<BlockId> kept_out;         // full blocks that rightly stayed out of the cache
     const std::string where = "round " + std::to_string(round);
-    for (int step = 0; step < 150; ++step) {
+    for (int step = 0; step < 200; ++step) {
       const std::string at = where + " step " + std::to_string(step);
-      const std::size_t free = r.cache.free_blocks(), idle = r.cache.idle_blocks();
+      const std::size_t free = r.cache.free_blocks(), idle = r.cache.idle_blocks(), held = r.cache.held_blocks();
       const std::size_t writes = r.store.writes, copies = r.store.copies;
-      std::vector<bool> cached_before(total);
+      r.store.touched.clear();
+      std::vector<bool> cached_before(total), busy_before(total);
       std::vector<int> users(total, 0);
-      for (BlockId b = 0; b < total; ++b) cached_before[b] = r.cache.is_cached(b);
+      for (BlockId b = 0; b < total; ++b) {
+        cached_before[b] = r.cache.is_cached(b);
+        busy_before[b] = r.store.busy(b);
+      }
       for (const auto& [id, _] : live) {
         for (const BlockId b : r.cache.blocks(id)) ++users[b];
       }
+      const std::size_t quiet_idle = static_cast<std::size_t>(
+          std::count_if(idle_order.begin(), idle_order.end(), [&](BlockId b) { return !busy_before[b]; }));
       bool failed = false;
-      const int what = live.empty() ? 0 : pick(10);
+      std::vector<BlockId> let_go;  // in the order in which they go idle, if they do
+      const int what = live.empty() ? 0 : pick(13);
       auto target = live.begin();
       if (!live.empty()) std::advance(target, pick(static_cast<int>(live.size())));
       if (what < 3) {
         Tokens prompt;
         const int n = pick(static_cast<int>(per_block) * 5 + 1);
         for (int i = 0; i < n; ++i) prompt.push_back(pick(6) == 0 ? 1 : 0);
-        std::size_t known = 0;  // whole blocks shared with a live sequence are certainly cached
-        for (const auto& [_, tokens] : live) {
-          std::size_t same = 0;
-          while (same < tokens.size() && same + 1 < prompt.size() && tokens[same] == prompt[same]) ++same;
-          known = std::max(known, same / per_block * per_block);
+        std::size_t known = 0, reused_idle = 0;
+        while (known + per_block < prompt.size()) {
+          const Tokens prefix(prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(known + per_block));
+          const auto hit = std::find_if(content.begin(), content.end(), [&](const auto& c) { return c.second == prefix; });
+          if (hit == content.end()) break;
+          reused_idle += users[hit->first] == 0 && !busy_before[hit->first] ? 1 : 0;
+          known += per_block;
         }
+        const std::size_t needed = (prompt.size() - known + per_block - 1) / per_block;
+        const std::size_t there = free + quiet_idle - reused_idle;
         const auto s = r.cache.start(prompt);
+        require(s.has_value() == (needed <= there), at + ": start() needs " + std::to_string(needed) + " new blocks and " + std::to_string(there) +
+                                                        " are available, but it " + (s ? "succeeded" : "failed"));
         if (s) {
-          require(s->cached_tokens % per_block == 0 && (s->cached_tokens < prompt.size() || prompt.empty()), at + ": cached_tokens is impossible");
-          require(s->cached_tokens >= known, at + ": start() missed cached blocks: found " + std::to_string(s->cached_tokens) + " tokens, at least " + std::to_string(known) + " are cached");
+          require_eq(s->cached_tokens, known, at + ": cached_tokens");
           require_eq(r.store.writes - writes, prompt.size() - s->cached_tokens, at + ": tokens written by start()");
           require(!live.contains(s->seq), at + ": start() returned the id of a live sequence");
           live[s->seq] = prompt;
         } else {
           failed = true;
-          const std::size_t needed = (prompt.size() - known + per_block - 1) / per_block;
-          require(needed + 0 > 0 && needed > free, at + ": start() failed although enough blocks were free");
         }
       } else if (what < 7) {
         Tokens more;
@@ -509,11 +757,14 @@ void random_operations(std::uint64_t buckets, unsigned salt) {
         if (used != 0 && !more.empty()) {
           const BlockId last = r.cache.blocks(target->first).back();
           copy = users[last] > 1 || cached_before[last];
+          for (const auto& [_, c] : r.store.unfinished) copy = copy || ((c.from == last || c.to == last) && used < c.count);
           needed += copy ? 1 : 0;
+          let_go.push_back(last);
         }
+        const std::size_t there = free + quiet_idle;
         const bool ok = r.cache.append(target->first, more);
-        require(ok == (needed <= free + idle), at + ": append() needs " + std::to_string(needed) + " blocks, " + std::to_string(free) +
-                                                  " free and " + std::to_string(idle) + " idle, but it " + (ok ? "succeeded" : "failed"));
+        require(ok == (needed <= there), at + ": append() needs " + std::to_string(needed) + " blocks and " + std::to_string(there) +
+                                             " are available, but it " + (ok ? "succeeded" : "failed"));
         failed = !ok;
         if (ok) {
           require_eq(r.store.writes - writes, more.size(), at + ": tokens written by append()");
@@ -524,36 +775,85 @@ void random_operations(std::uint64_t buckets, unsigned salt) {
         const auto f = r.cache.fork(target->first);
         require(f.has_value(), at + ": fork() failed");
         live[*f] = target->second;
-      } else if (what == 8) {
-        const std::size_t length = static_cast<std::size_t>(pick(static_cast<int>(target->second.size()) + 1));
-        r.cache.truncate(target->first, length);
-        target->second.resize(length);
+      } else if (what == 8 || what == 9) {
+        let_go = r.cache.blocks(target->first);
+        std::reverse(let_go.begin(), let_go.end());
+        if (what == 8) {
+          const std::size_t length = static_cast<std::size_t>(pick(static_cast<int>(target->second.size()) + 1));
+          r.cache.truncate(target->first, length);
+          target->second.resize(length);
+        } else {
+          r.cache.release(target->first);
+          live.erase(target);
+        }
       } else {
-        r.cache.release(target->first);
-        live.erase(target);
+        // One copy that doesn't wait for another one finishes.
+        std::vector<kv::CopyId> ready;
+        for (const auto& [id, c] : r.store.unfinished) {
+          const BlockId from = c.from;
+          const bool waits = std::any_of(r.store.unfinished.begin(), r.store.unfinished.find(id), [&](const auto& o) { return o.second.to == from; });
+          if (!waits) ready.push_back(id);
+        }
+        if (!ready.empty()) r.finish(ready[static_cast<std::size_t>(pick(static_cast<int>(ready.size())))]);
       }
+      if (what >= 7) require(r.store.writes == writes && r.store.copies == copies, at + ": a call that must not write or copy did");
       if (failed) {
         r.counts(free, idle, at + ", after a failed call");
+        require_eq(r.cache.held_blocks(), held, at + ", after a failed call: held blocks");
         require(r.store.writes == writes && r.store.copies == copies, at + ": a failed call wrote or copied tokens");
         for (BlockId b = 0; b < total; ++b) require(r.cache.is_cached(b) == cached_before[b], at + ": a failed call changed the prefix cache");
       }
       std::set<BlockId> in_use;
-      std::map<Tokens, BlockId> full;
       for (const auto& [id, tokens] : live) {
         r.holds(id, tokens, at + ", sequence " + std::to_string(id));
         const auto blocks = r.cache.blocks(id);
         in_use.insert(blocks.begin(), blocks.end());
-        for (std::size_t i = 0; (i + 1) * per_block <= tokens.size(); ++i) {
-          require(r.cache.is_cached(blocks[i]), at + ": a full block isn't in the prefix cache");
-          const Tokens prefix(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>((i + 1) * per_block));
-          const auto [known, added] = full.emplace(prefix, blocks[i]);
-          require(added || known->second == blocks[i], at + ": two sequences hold identical full blocks separately");
+      }
+      // Evicted: idle blocks that were filled again. Older ones must have gone first.
+      bool older_left = false;
+      std::vector<BlockId> still_idle;
+      for (const BlockId b : idle_order) {
+        if (r.store.touched.contains(b)) {
+          require(!busy_before[b], at + ": evicted a block that an unfinished copy needs");
+          require(!older_left, at + ": evicted a block although another one has been idle for longer");
+          content.erase(b);
+        } else if (!in_use.contains(b)) {
+          still_idle.push_back(b);
+          older_left = older_left || !busy_before[b];
         }
       }
-      require_eq(r.cache.free_blocks() + r.cache.idle_blocks() + in_use.size(), total, at + ": free + idle + in use");
-      std::size_t cached_idle = 0;
-      for (BlockId b = 0; b < total; ++b) cached_idle += r.cache.is_cached(b) && !in_use.contains(b) ? 1 : 0;
-      require_eq(r.cache.idle_blocks(), cached_idle, at + ": idle_blocks() and is_cached() disagree");
+      idle_order = still_idle;
+      for (const auto& [id, tokens] : live) {
+        const auto blocks = r.cache.blocks(id);
+        for (std::size_t i = 0; (i + 1) * per_block <= tokens.size(); ++i) {
+          const Tokens prefix(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>((i + 1) * per_block));
+          if (!r.cache.is_cached(blocks[i])) {
+            // Only right if it was filled while an unfinished copy needed it.
+            if (!kept_out.contains(blocks[i]) || r.store.touched.contains(blocks[i])) {
+              require(r.store.busy(blocks[i]), at + ": a full block isn't in the prefix cache");
+              kept_out.insert(blocks[i]);
+            }
+            continue;
+          }
+          const auto [known, added] = content.emplace(blocks[i], prefix);
+          require(added || known->second == prefix, at + ": a block is shared by two different prefixes");
+        }
+      }
+      std::set<Tokens> different;
+      for (const auto& [b, prefix] : content) {
+        require(r.cache.is_cached(b), at + ": a block left the prefix cache without being evicted");
+        require(different.insert(prefix).second, at + ": two identical full blocks are in the prefix cache");
+      }
+      for (const BlockId b : let_go) {
+        if (content.contains(b) && !in_use.contains(b) && std::find(idle_order.begin(), idle_order.end(), b) == idle_order.end()) idle_order.push_back(b);
+      }
+      std::size_t want_held = 0;
+      for (BlockId b = 0; b < total; ++b) {
+        if (r.cache.is_cached(b)) require(content.contains(b), at + ": is_cached() is true for a block that isn't full");
+        else if (!in_use.contains(b) && r.store.busy(b)) ++want_held;
+      }
+      require_eq(r.cache.held_blocks(), want_held, at + ": held blocks");
+      r.counts(total - in_use.size() - idle_order.size() - want_held, idle_order.size(), at);
     }
   }
 }
@@ -585,6 +885,14 @@ const std::vector<std::pair<std::string, void (*)()>> kChecks = {
     {"truncate_then_append", truncate_then_append},
     {"truncate_shared", truncate_shared},
     {"nothing_to_do", nothing_to_do},
+    {"copied_block_is_held", copied_block_is_held},
+    {"write_behind_a_copy_in_place", write_behind_a_copy_in_place},
+    {"write_into_the_source_of_a_copy", write_into_the_source_of_a_copy},
+    {"write_into_the_destination_of_a_copy", write_into_the_destination_of_a_copy},
+    {"busy_idle_block_is_not_evicted", busy_idle_block_is_not_evicted},
+    {"block_after_an_evicted_one", block_after_an_evicted_one},
+    {"copied_block_does_not_switch", copied_block_does_not_switch},
+    {"reused_block_with_a_copy", reused_block_with_a_copy},
     {"random_operations", random_ops},
     {"random_operations_with_collisions", random_ops_with_collisions},
 };

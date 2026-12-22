@@ -29,6 +29,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("validate", help="check that graders pass the reference and fail mutants")
     p.add_argument("tasks", nargs="*", help="task ids (default: all)")
     p.add_argument("--runs", type=int, default=3, help="runs of the reference and of each mutant")
+    p.add_argument("--jobs", type=int, default=1, help="trials to run at once")
     p.add_argument("--backend", default="local", choices=["local", "docker"])
     p.add_argument("--keep", type=Path, help="keep trial folders here")
 
@@ -59,7 +60,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "validate":
         tasks = [find(t) for t in args.tasks] if args.tasks else all_tasks()
         backend = make_backend(args.backend)
-        results = [validate(t, backend, args.runs, args.keep / t.id if args.keep else None) for t in tasks]
+        results = [validate(t, backend, args.runs, args.keep / t.id if args.keep else None, args.jobs) for t in tasks]
         return 0 if all(results) else 1
 
     if args.command == "run":

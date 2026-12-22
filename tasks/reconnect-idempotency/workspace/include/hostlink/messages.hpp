@@ -35,7 +35,7 @@ using ToMachine = std::variant<Hello, Command>;
 
 // The answer to Hello. The machine gives a session a new memory number each time
 // it starts to remember it, and repeats that number for as long as it remembers
-// the session. It never uses a number twice. So the same number as before means
+// the session. It never uses a number twice, not even after a restart. So the same number as before means
 // that the machine still knows which of the session's commands it has run.
 struct Welcome {
   std::uint64_t memory = 0;

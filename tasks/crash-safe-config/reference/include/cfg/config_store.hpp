@@ -17,7 +17,7 @@ enum class Status {
   kIoError,   // a file couldn't be written
 };
 
-// The machine's configuration, kept in the file `name`.
+// The machine's configuration, kept in the files `name` and `name`.limits.
 class ConfigStore {
  public:
   static constexpr int kVersion = 3;
@@ -34,21 +34,30 @@ class ConfigStore {
   // Changes a setting in memory, or adds it at the end.
   void set(std::string_view key, std::string_view value);
 
-  // Writes the settings to the file. The file always holds either the old
-  // settings or the new ones, whatever fails.
+  // Writes the settings to both files. After a power failure or an error, the
+  // next open() finds either all the old settings or all the new ones.
   Status save();
 
-  // Puts the file from before the last migration back, and removes the backup.
+  // Puts the file from before the last migration back, and removes the backup
+  // and the limits file.
   // kNotFound if there is no backup.
   Status rollback();
 
  private:
-  bool replace(const std::string& name, const std::string& contents);
+  using Lines = std::vector<std::string>;  // without the newline; the version line is first
+
+  bool write_new(const std::string& name, const std::string& contents);
+  bool replace_both(const std::string& main, const std::string& limits);
+  bool finish_interrupted();
+
+  std::string limits_name() const { return name_ + ".limits"; }
   std::string backup_name() const { return name_ + ".bak"; }
+  std::string journal_name() const { return name_ + ".journal.tmp"; }
 
   Fs& fs_;
   std::string name_;
-  std::vector<std::string> lines_;  // without the newline; the version line is first
+  Lines main_;    // the file `name_`
+  Lines limits_;  // the file limits_name()
 };
 
 }  // namespace cfg

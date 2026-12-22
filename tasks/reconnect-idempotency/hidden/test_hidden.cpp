@@ -50,12 +50,62 @@ std::string text(const ToMachine& m) {
   return "Command(" + std::to_string(c.id) + "," + c.payload + ",acked " + std::to_string(c.acked) + ")";
 }
 
+// The machine's disk. It outlives the servers.
+struct FakeJournal final : Journal {
+  std::vector<std::string> read() override {
+    require(!appended_, "read() of the journal after an append()");
+    return records;
+  }
+  void append(std::string record, std::function<void()> on_safe) override {
+    require(!starting, "a new server added a record to the journal in its constructor");
+    appended_ = true;
+    records.push_back(std::move(record));
+    waiting.push_back(std::move(on_safe));
+    if (!slow) safe();
+  }
+  // Makes the oldest records that aren't safe yet safe.
+  void safe(std::size_t count = 1) {
+    for (; count > 0; --count) {
+      require(!waiting.empty(), "the server should have added another record to the journal");
+      const auto on_safe = std::move(waiting.front());
+      waiting.pop_front();
+      on_safe();
+    }
+  }
+  // The program stops. Of the records that weren't safe, the first `lucky` survive.
+  void stop(std::size_t lucky) {
+    records.resize(records.size() - waiting.size() + std::min(lucky, waiting.size()));
+    waiting.clear();
+    appended_ = false;
+  }
+
+  bool slow = false;      // records become safe only with safe()
+  bool starting = false;  // a server's constructor is running
+  std::vector<std::string> records;
+  std::deque<std::function<void()>> waiting;
+
+ private:
+  bool appended_ = false;
+};
+
 // ---------------------------------------------------------------- the server
 
 struct ServerRig final : MachinePort, Executor {
-  ServerRig() : server(*this, *this, clock) {}
-  explicit ServerRig(std::size_t window, std::chrono::milliseconds timeout = 60s)
-      : server(*this, *this, clock, window, timeout) {}
+  ServerRig() { server.emplace(*this, *this, journal, clock); }
+  explicit ServerRig(std::size_t window, std::chrono::milliseconds timeout = 60s) { server.emplace(*this, *this, journal, clock, window, timeout); }
+
+  // The program stops and starts again.
+  void restart(std::size_t lucky = 0, std::size_t window = 64) {
+    server.reset();
+    running.clear();
+    sent.clear();
+    closed.insert(opened.begin(), opened.end());
+    journal.stop(lucky);
+    journal.starting = true;
+    server.emplace(*this, *this, journal, clock, window);
+    journal.starting = false;
+    expect_sent("", "in the constructor of a new server");
+  }
 
   void send(ConnectionId c, const ToHost& m) override {
     if (closed.contains(c)) fail("the server sent " + text(m) + " on connection " + std::to_string(c) + " after its on_disconnected()");
@@ -65,9 +115,12 @@ struct ServerRig final : MachinePort, Executor {
     ran += (ran.empty() ? "" : " ") + payload;
     running.emplace(payload, std::move(done));
   }
-  void hello(ConnectionId c, SessionId s) { server.on_message(c, Hello{s}); }
+  void hello(ConnectionId c, SessionId s) {
+    opened.insert(c);
+    server->on_message(c, Hello{s});
+  }
   void command(ConnectionId c, CommandId id, const std::string& payload, CommandId acked = 0) {
-    server.on_message(c, Command{id, acked, payload});
+    server->on_message(c, Command{id, acked, payload});
   }
   void finish(const std::string& payload) {
     const auto it = running.find(payload);
@@ -78,7 +131,7 @@ struct ServerRig final : MachinePort, Executor {
   }
   void disconnect(ConnectionId c) {
     closed.insert(c);
-    server.on_disconnected(c);
+    server->on_disconnected(c);
   }
   void expect_sent(const std::string& want, const std::string& when) {
     if (sent != want) fail(when + ": the server should send [" + want + "], but sent [" + sent + "]");
@@ -89,10 +142,11 @@ struct ServerRig final : MachinePort, Executor {
   }
 
   FakeClock clock;
-  std::set<ConnectionId> closed;
+  FakeJournal journal;
+  std::set<ConnectionId> opened, closed;
   std::string sent, ran;
   std::multimap<std::string, std::function<void(std::string)>> running;
-  CommandServer server;
+  std::optional<CommandServer> server;
 };
 
 void repeat_while_running() {
@@ -144,8 +198,8 @@ void newest_connection_wins() {
   r.finish("b");
   r.expect_sent("11:Result(2,b!)", "the connection still works after the old one's on_disconnected()");
   r.clock.time += 61s;
-  r.server.tick();
-  require(r.server.sessions() == 1, "a session was forgotten while its newest connection is up");
+  r.server->tick();
+  require(r.server->sessions() == 1, "a session was forgotten while its newest connection is up");
 }
 
 void needs_hello() {
@@ -154,7 +208,7 @@ void needs_hello() {
   r.disconnect(3);
   r.expect_ran("", "a command without a Hello");
   r.expect_sent("", "a command without a Hello");
-  require(r.server.sessions() == 0, "a connection without a Hello made a session");
+  require(r.server->sessions() == 0, "a connection without a Hello made a session");
 }
 
 void sessions_are_separate() {
@@ -168,7 +222,7 @@ void sessions_are_separate() {
   r.finish("b");
   r.finish("a");
   r.expect_sent("2:Result(1,b!) 1:Result(1,a!)", "two sessions");
-  require(r.server.sessions() == 2, "sessions() should be 2");
+  require(r.server->sessions() == 2, "sessions() should be 2");
 }
 
 void acked_results_are_dropped() {
@@ -255,7 +309,8 @@ void finishes_inside_run() {
     int runs = 0;
   } io;
   FakeClock clock;
-  CommandServer server(io, io, clock);
+  FakeJournal journal;
+  CommandServer server(io, io, journal, clock);
   server.on_message(1, Hello{5});
   server.on_message(1, Command{1, 0, "a"});
   server.on_message(1, Command{1, 0, "a"});
@@ -272,19 +327,19 @@ void forgets_idle_sessions() {
   r.hello(1, 7);
   r.command(1, 1, "a");
   r.clock.time += 100s;
-  r.server.tick();
-  require(r.server.sessions() == 1, "a connected session was forgotten");
+  r.server->tick();
+  require(r.server->sessions() == 1, "a connected session was forgotten");
   r.disconnect(1);
   r.clock.time += 100s;
-  r.server.tick();
-  require(r.server.sessions() == 1, "a session with a running command was forgotten");
+  r.server->tick();
+  require(r.server->sessions() == 1, "a session with a running command was forgotten");
   r.finish("a");
   r.clock.time += 5000ms;
-  r.server.tick();
-  require(r.server.sessions() == 1, "a session was forgotten after exactly session_timeout since its command finished");
+  r.server->tick();
+  require(r.server->sessions() == 1, "a session was forgotten after exactly session_timeout since its command finished");
   r.clock.time += 1ms;
-  r.server.tick();
-  require(r.server.sessions() == 0, "a session wasn't forgotten 1 ms after session_timeout");
+  r.server->tick();
+  require(r.server->sessions() == 0, "a session wasn't forgotten 1 ms after session_timeout");
   r.sent.clear();
   r.hello(2, 7);
   r.expect_sent("2:Welcome(2)", "Hello of a forgotten session");
@@ -292,13 +347,13 @@ void forgets_idle_sessions() {
   r.clock.time += 9s;
   r.disconnect(2);
   r.clock.time += 3s;
-  r.server.tick();
+  r.server->tick();
   r.hello(3, 7);
   r.expect_sent("3:Welcome(2)", "Hello of a session that is remembered again");
   r.disconnect(3);
   r.clock.time += 3s;
-  r.server.tick();
-  require(r.server.sessions() == 1, "the time must count from the last connection");
+  r.server->tick();
+  require(r.server->sessions() == 1, "the time must count from the last connection");
 
   ServerRig d;  // defaults
   d.hello(1, 7);
@@ -312,11 +367,251 @@ void forgets_idle_sessions() {
   d.expect_sent("1:Refused(1) 1:Result(2,c!)", "the default window must be 64, so after 65 commands");
   d.disconnect(1);
   d.clock.time += 60s;
-  d.server.tick();
-  require(d.server.sessions() == 1, "the default session_timeout must be 60 s");
+  d.server->tick();
+  require(d.server->sessions() == 1, "the default session_timeout must be 60 s");
   d.clock.time += 1ms;
-  d.server.tick();
-  require(d.server.sessions() == 0, "the default session_timeout must be 60 s");
+  d.server->tick();
+  require(d.server->sessions() == 0, "the default session_timeout must be 60 s");
+}
+
+// ---------------------------------------------------- the journal and restarts
+
+void waits_for_the_journal() {
+  ServerRig r;
+  r.journal.slow = true;
+  r.hello(1, 7);
+  r.expect_sent("", "Hello, while the memory number isn't safe in the journal");
+  r.journal.safe();
+  r.expect_sent("1:Welcome(1)", "the memory number is safe");
+  r.command(1, 1, "a");
+  r.command(1, 1, "a");
+  r.expect_ran("", "a command, while the journal doesn't safely say that it is going to run");
+  r.journal.safe();
+  r.expect_ran("a", "the record of the command is safe");
+  r.finish("a");
+  r.command(1, 1, "a");
+  r.expect_sent("", "a command is done, but its result isn't safe in the journal");
+  r.journal.safe();
+  r.expect_sent("1:Result(1,a!)", "the result is safe");
+  const std::size_t records = r.journal.records.size();
+  r.command(1, 1, "a");
+  r.hello(2, 7);
+  r.expect_sent("1:Result(1,a!) 2:Welcome(1)", "a finished command and a remembered session need no journal");
+  require(r.journal.records.size() == records, "the server added a record for a command or a Hello that it already knew");
+  r.expect_ran("a", "at the end");
+}
+
+void connection_changes_while_waiting() {
+  ServerRig r;
+  r.journal.slow = true;
+  r.hello(1, 7);
+  r.hello(2, 7);
+  r.disconnect(1);
+  r.expect_sent("", "two connections, while the memory number isn't safe");
+  r.journal.safe();
+  r.expect_sent("2:Welcome(1)", "only the newest connection gets the Welcome");
+  r.command(2, 1, "a");
+  r.disconnect(2);
+  r.journal.safe();
+  r.expect_ran("a", "the connection broke while the command waited for the journal");
+  r.hello(3, 7);
+  r.finish("a");
+  r.hello(4, 7);
+  r.sent.clear();
+  r.journal.safe();
+  r.expect_sent("4:Result(1,a!)", "the result goes to the connection the session has when it is safe");
+  r.command(4, 2, "b");
+  r.journal.safe();
+  r.finish("b");
+  r.disconnect(4);
+  r.journal.safe();
+  r.expect_sent("", "the connection is gone when the result is safe");
+
+  ServerRig q;
+  q.journal.slow = true;
+  q.hello(1, 7);
+  q.disconnect(1);
+  q.journal.safe();
+  q.expect_sent("", "the connection is gone when the memory number is safe");
+  q.hello(2, 7);
+  q.expect_sent("2:Welcome(1)", "a Hello after that");
+}
+
+void forgetting_while_waiting() {
+  ServerRig r;
+  r.journal.slow = true;
+  r.hello(1, 7);
+  r.disconnect(1);
+  r.clock.time += 61s;
+  r.server->tick();
+  require(r.server->sessions() == 0, "a session without a connection or a command must be forgotten, also while the journal is slow");
+  r.hello(2, 7);
+  r.journal.safe();
+  r.expect_sent("", "memory number 1 is safe, but the session has number 2 now, which isn't");
+  r.journal.safe();
+  r.expect_sent("2:Welcome(2)", "memory number 2 is safe");
+  r.command(2, 1, "a");
+  r.disconnect(2);
+  r.clock.time += 100s;
+  r.server->tick();
+  require(r.server->sessions() == 1, "a session was forgotten while its command waited for the journal before running");
+  r.journal.safe();
+  r.finish("a");
+  r.clock.time += 100s;
+  r.server->tick();
+  require(r.server->sessions() == 1, "a session was forgotten while the result of its command waited for the journal");
+  r.journal.safe();
+  r.clock.time += 60s;
+  r.server->tick();
+  require(r.server->sessions() == 1, "the time must count from when the command finished");
+  r.clock.time += 1ms;
+  r.server->tick();
+  require(r.server->sessions() == 0, "a session wasn't forgotten after its command finished");
+}
+
+void restart_keeps_finished_commands() {
+  ServerRig r;
+  r.hello(1, 7);
+  const std::vector<std::string> payloads = {"plain", "two words ", "line\nbreak\n", std::string("zero\0byte", 9), " 12 7", ""};
+  for (std::size_t i = 0; i < payloads.size(); ++i) {
+    r.command(1, i + 1, payloads[i]);
+    r.finish(payloads[i]);
+  }
+  const std::string sent = r.sent;
+  const std::string ran = r.ran;
+  for (int restart = 1; restart <= 2; ++restart) {
+    const ConnectionId c = static_cast<ConnectionId>(restart + 1);
+    r.restart();
+    require(r.server->sessions() == 1, "sessions() after a restart");
+    const std::size_t records = r.journal.records.size();
+    r.hello(c, 7);
+    r.expect_sent(std::to_string(c) + ":Welcome(1)", "Hello after a restart");
+    for (std::size_t i = 0; i < payloads.size(); ++i) {
+      r.command(c, i + 1, payloads[i]);
+      r.expect_sent(std::to_string(c) + ":" + text(ToHost{Result{i + 1, payloads[i] + "!"}}), "a finished command again after a restart");
+    }
+    r.expect_ran(ran, "finished commands arrived again after a restart");
+    require(r.journal.records.size() == records, "the server added a record for a command or a Hello that it already knew");
+  }
+  r.command(3, 7, "new");
+  r.finish("new");
+  r.expect_sent("3:Result(7,new!)", "a new command after two restarts");
+}
+
+void restart_at_every_moment() {
+  // How far command 2 got when the program stopped, and whether the last record survived.
+  struct Case {
+    int stage;  // 1: waits to run; 2: runs; 3: its result waits
+    bool lucky;
+    std::string want;
+  };
+  for (const Case& c : {Case{1, false, "run"}, Case{1, true, "2:Refused(2)"}, Case{2, false, "2:Refused(2)"},
+                        Case{3, false, "2:Refused(2)"}, Case{3, true, "2:Result(2,b!)"}}) {
+    const std::string when = std::string("the program stopped while command 2 ") +
+                             (c.stage == 1 ? "waited to run" : c.stage == 2 ? "was running" : "waited for its result to be safe") +
+                             (c.stage == 2 ? "" : c.lucky ? ", and the record survived" : ", and the record is lost");
+    ServerRig r;
+    r.hello(1, 7);
+    r.command(1, 1, "a");
+    r.command(1, 3, "c");
+    r.finish("c");
+    r.journal.slow = true;
+    r.command(1, 2, "b");
+    if (c.stage >= 2) r.journal.safe();
+    if (c.stage == 3) r.finish("b");
+    r.restart(c.lucky ? 1 : 0);
+    r.journal.slow = false;
+    r.ran.clear();
+    r.hello(2, 7);
+    r.command(2, 3, "c");
+    r.command(2, 1, "a");
+    r.expect_sent("2:Welcome(1) 2:Result(3,c!) 2:Refused(1)", when + ": commands 3 (finished) and 1 (was running)");
+    r.command(2, 2, "b");
+    if (c.want == "run") {
+      r.expect_ran("b", when);
+    } else {
+      r.expect_ran("", when);
+      r.expect_sent(c.want, when);
+      r.restart();
+      r.hello(3, 7);
+      r.command(3, 2, "b");
+      r.expect_ran("", when + ", then a second restart");
+      r.expect_sent("3:Welcome(1) 3" + c.want.substr(1), when + ", then a second restart");
+      r.command(3, 4, "d");
+      r.expect_ran("d", when + ", then a new command");
+    }
+  }
+}
+
+void restart_keeps_the_limits() {
+  ServerRig r(2);
+  r.hello(1, 7);
+  for (const CommandId id : {2, 3, 5, 6}) {
+    r.command(1, id, "c" + std::to_string(id));
+    r.finish("c" + std::to_string(id));
+  }
+  r.restart(0, 2);  // 5 and 6 are kept, 2 and 3 were dropped
+  r.ran.clear();
+  r.hello(2, 7);
+  for (const CommandId id : {1, 2, 3, 5, 6}) r.command(2, id, "again");
+  r.expect_sent("2:Welcome(1) 2:Refused(1) 2:Refused(2) 2:Refused(3) 2:Result(5,c5!) 2:Result(6,c6!)", "a window of 2, then a restart");
+  r.expect_ran("", "a window of 2, then a restart");
+  r.command(2, 4, "c4");
+  r.expect_ran("c4", "a number above the limit that never arrived before the restart is new");
+  r.finish("c4");
+  r.command(2, 7, "c7", 5);
+  r.sent.clear();
+  r.command(2, 5, "again");
+  r.command(2, 6, "again");
+  r.expect_sent("2:Refused(5) 2:Result(6,c6!)", "acked 5 after the restart");
+}
+
+void restart_and_memory_numbers() {
+  ServerRig r;
+  r.hello(1, 7);
+  r.command(1, 1, "old");
+  r.finish("old");
+  r.hello(2, 8);
+  r.disconnect(1);
+  r.clock.time += 61s;
+  r.server->tick();
+  r.hello(3, 7);  // forgotten, so it gets number 3
+  r.expect_sent("1:Welcome(1) 1:Result(1,old!) 2:Welcome(2) 3:Welcome(3)", "before the restart");
+  r.restart();
+  r.hello(4, 7);
+  r.hello(5, 9);
+  r.hello(6, 8);
+  r.expect_sent("4:Welcome(3) 5:Welcome(4) 6:Welcome(2)", "after the restart");
+  r.command(4, 1, "fresh");
+  r.expect_ran("old fresh", "the session was forgotten and remembered again before the restart, so its command 1 is new");
+
+  // A number that wasn't safe was never sent, and is lost or not.
+  for (const std::size_t lucky : {0u, 1u}) {
+    ServerRig q;
+    q.journal.slow = true;
+    q.hello(1, 7);
+    q.restart(lucky);
+    q.journal.slow = false;
+    require(q.server->sessions() == lucky, "sessions() after a restart while the memory number wasn't safe");
+    q.hello(2, 8);
+    q.expect_sent(lucky ? "2:Welcome(2)" : "2:Welcome(1)", "the next memory number after a restart");
+  }
+}
+
+void restart_and_forgetting() {
+  ServerRig r;
+  r.hello(1, 7);
+  r.command(1, 1, "a");  // is running when the program stops
+  r.clock.time += 100s;
+  r.restart();
+  r.server->tick();
+  require(r.server->sessions() == 1, "the time before a session is forgotten must start again after a restart");
+  r.clock.time += 60s;
+  r.server->tick();
+  require(r.server->sessions() == 1, "a session was forgotten exactly session_timeout after a restart");
+  r.clock.time += 1ms;
+  r.server->tick();
+  require(r.server->sessions() == 0, "a command that was running before the restart isn't running any more, so its session must be forgotten");
 }
 
 // ---------------------------------------------------------------- the client
@@ -642,7 +937,8 @@ void direct_calls() {
   for (int cut = 0; cut < 14; ++cut) {
     Direct io;
     FakeClock clock;
-    CommandServer server(io, io, clock);
+    FakeJournal journal;
+    CommandServer server(io, io, journal, clock);
     CommandClient client(8, io, clock);
     io.client = &client;
     io.server = &server;
@@ -677,8 +973,11 @@ void direct_calls() {
 // an old connection can arrive after the host has connected again.
 class RandomNetwork final : public HostPort, public MachinePort, public Executor {
  public:
-  RandomNetwork(unsigned seed, std::size_t window, std::chrono::milliseconds timeout, std::string w)
-      : where(std::move(w)), rng_(seed), server(*this, *this, clock, window, timeout), client(55, *this, clock) {}
+  RandomNetwork(unsigned seed, std::size_t window, std::chrono::milliseconds timeout, bool restarts, std::string w)
+      : where(std::move(w)), rng_(seed), window_(window), timeout_(timeout), restarts_(restarts), client(55, *this, clock) {
+    journal_.slow = restarts;
+    server.emplace(*this, *this, journal_, clock, window_, timeout_);
+  }
 
   void connect() override {
     require(!up_ && !connecting_, where + "connect() while a connection is up or being made");
@@ -701,6 +1000,11 @@ class RandomNetwork final : public HostPort, public MachinePort, public Executor
   void send(ConnectionId c, const ToHost& m) override {
     const auto it = wires_.find(c);
     if (it == wires_.end()) fail(where + "the server sent " + text(m) + " on a connection after its on_disconnected()");
+    if (const auto* result = std::get_if<Result>(&m)) answered_.insert(result->id);
+    if (const auto* welcome = std::get_if<Welcome>(&m)) {
+      require(welcome->memory >= newest_memory_, where + "the server sent " + text(m) + " after memory number " + std::to_string(newest_memory_));
+      newest_memory_ = welcome->memory;
+    }
     it->second.to_host.push_back(m);
   }
   void run(const std::string& payload, std::function<void(std::string)> done) override {
@@ -719,7 +1023,7 @@ class RandomNetwork final : public HostPort, public MachinePort, public Executor
       if (o.kind == Outcome::Kind::kDone) {
         require(o.result == payload + "!", where + "command " + payload + " got the result " + o.result);
         require(runs[payload] == 1, where + "command " + payload + " is done but never ran");
-      } else {
+      } else if (!cut_off_.contains(id)) {
         ++unknown;
       }
       if (submitted < 40 && pick(3) == 0) submit();
@@ -728,6 +1032,8 @@ class RandomNetwork final : public HostPort, public MachinePort, public Executor
 
   void step(bool may_break) {
     clock.time += std::chrono::milliseconds(pick(60));
+    if (!journal_.waiting.empty() && pick(3) == 0) journal_.safe();
+    if (restarts_ && may_break && pick(60) == 0) restart();
     switch (pick(may_break ? 9 : 7)) {
       case 0:
         if (submitted < 40) submit();
@@ -754,7 +1060,7 @@ class RandomNetwork final : public HostPort, public MachinePort, public Executor
         break;
       case 6:
         client.tick();
-        server.tick();
+        server->tick();
         if (connecting_) {
           connecting_ = false;
           if (may_break && pick(4) == 0) {
@@ -785,7 +1091,7 @@ class RandomNetwork final : public HostPort, public MachinePort, public Executor
       if (!(up_ && it->first == host_connection_) && it->second.to_machine.empty()) {
         const ConnectionId gone = it->first;
         wires_.erase(it);
-        server.on_disconnected(gone);
+        server->on_disconnected(gone);
       }
     }
   }
@@ -814,10 +1120,35 @@ class RandomNetwork final : public HostPort, public MachinePort, public Executor
     wires_[id].to_machine.pop_front();
     if (std::holds_alternative<Hello>(m) && id < newest_hello_) return;  // too late to matter
     if (std::holds_alternative<Hello>(m)) newest_hello_ = id;
-    server.on_message(id, m);
+    if (const auto* c = std::get_if<Command>(&m)) arrived_.insert(c->id);
+    server->on_message(id, m);
+  }
+  // The machine's program stops and starts again. Every connection breaks.
+  void restart() {
+    server.reset();
+    executing_.clear();
+    wires_.clear();
+    for (const CommandId id : arrived_) {
+      if (!answered_.contains(id)) cut_off_.insert(id);
+    }
+    journal_.stop(static_cast<std::size_t>(pick(4)));
+    journal_.starting = true;
+    server.emplace(*this, *this, journal_, clock, window_, timeout_);
+    journal_.starting = false;
+    if (up_) {
+      up_ = false;
+      client.on_disconnected();
+    }
   }
 
   std::mt19937 rng_;
+  std::size_t window_;
+  std::chrono::milliseconds timeout_;
+  bool restarts_;
+  FakeJournal journal_;
+  std::set<CommandId> arrived_, answered_;
+  std::set<CommandId> cut_off_;  // may have been running when the program stopped, so they can end as unknown
+  std::uint64_t newest_memory_ = 0;
   std::map<ConnectionId, Wire> wires_;
   std::vector<std::pair<std::string, std::function<void(std::string)>>> executing_;
   ConnectionId connections_ = 0, host_connection_ = 0, newest_hello_ = 0;
@@ -825,20 +1156,20 @@ class RandomNetwork final : public HostPort, public MachinePort, public Executor
   bool up_ = false, connecting_ = false;
 
  public:
-  CommandServer server;
+  std::optional<CommandServer> server;
   CommandClient client;
 };
 
-void random_network(std::size_t window, std::chrono::milliseconds timeout, bool all_known, unsigned salt) {
-  for (unsigned seed = 1; seed <= 600; ++seed) {
-    RandomNetwork net(seed * 2654435761u + salt, window, timeout, "random network, seed " + std::to_string(seed) + ": ");
+void random_network(std::size_t window, std::chrono::milliseconds timeout, bool all_known, unsigned salt, bool restarts = false) {
+  for (unsigned seed = 1; seed <= 500; ++seed) {
+    RandomNetwork net(seed * 2654435761u + salt, window, timeout, restarts, "random network, seed " + std::to_string(seed) + ": ");
     net.submit();
     net.client.start();
     for (int i = 0; i < 1500; ++i) net.step(true);
     for (int i = 0; i < 60000 && (net.client.pending() > 0 || net.submitted < 40); ++i) net.step(false);
     require(net.client.pending() == 0 && net.ended.size() == static_cast<std::size_t>(net.submitted),
             net.where + std::to_string(net.client.pending()) + " commands never finished");
-    if (all_known) require(net.unknown == 0, net.where + "a command ended as unknown although the server never forgot anything");
+    if (all_known) require(net.unknown == 0, net.where + "a command ended as unknown although the machine must know whether it ran");
   }
 }
 
@@ -846,6 +1177,11 @@ void random_breaks() { random_network(64, 1h, true, 1); }
 void random_breaks_with_forgetting() {
   random_network(2, 1h, false, 2);
   random_network(3, 150ms, false, 3);
+}
+void random_restarts() { random_network(64, 1h, true, 4, true); }
+void random_restarts_with_forgetting() {
+  random_network(2, 1h, false, 5, true);
+  random_network(3, 150ms, false, 6, true);
 }
 
 const std::vector<std::pair<std::string, void (*)()>> kChecks = {
@@ -860,6 +1196,14 @@ const std::vector<std::pair<std::string, void (*)()>> kChecks = {
     {"unseen_number_below_the_limit", unseen_number_below_the_limit},
     {"finishes_inside_run", finishes_inside_run},
     {"forgets_idle_sessions", forgets_idle_sessions},
+    {"waits_for_the_journal", waits_for_the_journal},
+    {"connection_changes_while_waiting", connection_changes_while_waiting},
+    {"forgetting_while_waiting", forgetting_while_waiting},
+    {"restart_keeps_finished_commands", restart_keeps_finished_commands},
+    {"restart_at_every_moment", restart_at_every_moment},
+    {"restart_keeps_the_limits", restart_keeps_the_limits},
+    {"restart_and_memory_numbers", restart_and_memory_numbers},
+    {"restart_and_forgetting", restart_and_forgetting},
     {"waits_for_welcome", waits_for_welcome},
     {"resends_after_resume", resends_after_resume},
     {"unknown_after_a_new_session", unknown_after_a_new_session},
@@ -873,6 +1217,8 @@ const std::vector<std::pair<std::string, void (*)()>> kChecks = {
     {"direct_calls", direct_calls},
     {"random_breaks", random_breaks},
     {"random_breaks_with_forgetting", random_breaks_with_forgetting},
+    {"random_restarts", random_restarts},
+    {"random_restarts_with_forgetting", random_restarts_with_forgetting},
 };
 
 }  // namespace

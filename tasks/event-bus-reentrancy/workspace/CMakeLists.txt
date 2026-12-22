@@ -11,8 +11,16 @@ if(BUS_SANITIZE)
   add_link_options(-fsanitize=address,undefined)
 endif()
 
+option(BUS_TSAN "Build with ThreadSanitizer" OFF)
+if(BUS_TSAN)
+  add_compile_options(-fsanitize=thread)
+  add_link_options(-fsanitize=thread)
+endif()
+
 add_library(bus src/event_bus.cpp src/alarm_panel.cpp)
 target_include_directories(bus PUBLIC include)
+find_package(Threads REQUIRED)
+target_link_libraries(bus PUBLIC Threads::Threads)
 target_compile_options(bus PRIVATE -Wall -Wextra)
 
 enable_testing()

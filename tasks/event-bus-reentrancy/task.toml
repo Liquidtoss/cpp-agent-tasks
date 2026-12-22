@@ -1,11 +1,12 @@
 id = "event-bus-reentrancy"
-title = "Event bus: handlers that change the bus while it publishes"
+title = "Event bus: handlers that change the bus while several threads publish"
 language = "cpp"
 time_limit_minutes = 45
 summary = """
 Make an in-process event bus safe when handlers subscribe, unsubscribe, publish
-and even destroy the bus while it is publishing, with prompt release of what
-handlers captured and no heap allocation per publish.
+and even destroy the bus while it is publishing, on several threads at once.
+reset() must wait for other threads without ever deadlocking, and publish() must
+not allocate.
 """
 
 # Why this is hard for an agent (several sources, not one).
@@ -13,6 +14,8 @@ difficulty = [
   "memory lifetime: a handler can destroy itself, other handlers or the whole bus while it runs",
   "nested publishes that see different sets of handlers, in priority order",
   "prompt release of captured state, whose destructors call back into the bus",
+  "reset() returns only after the handler was destroyed, also when another thread ran it last, but never waits inside a handler of the same bus",
+  "no lock may be held while a handler runs or is destroyed, so the bookkeeping must survive every interleaving",
   "a no-allocation rule for publish() that is stated only in CONTRIBUTING.md and rules out the usual copy of the handler list",
   "exception safety of all the bookkeeping",
 ]
@@ -52,3 +55,18 @@ exception_leaves_bus_usable = "A handler exception leaves publish(), and the bus
 publish_does_not_allocate = "publish() makes no heap allocation, also with 300 handlers and 101 levels"
 alarm_panel_unchanged = "The HMI team's AlarmPanel works unchanged and can be muted by a handler"
 random_scripts = "400 random scripts of nested operations match a simple model"
+destroy_bus_in_handler_destructor = "The destructor of a handler can destroy the bus"
+same_handler_on_two_threads = "Two threads can run the same handler at the same time"
+bus_is_free_while_a_handler_runs = "Other threads can use the bus while a handler runs"
+reset_waits_for_other_thread = "reset() waits until the handler has returned on another thread and is destroyed"
+reset_waits_for_every_call = "reset() waits for all calls of the handler on all threads"
+reset_waits_after_an_exception = "A handler that throws still wakes the waiting reset()"
+handlers_reset_each_other = "Two running handlers can reset each other without a deadlock"
+reset_inside_handler_never_waits = "reset() in a nested handler returns at once, and the other thread destroys the handler"
+handler_of_another_bus_waits = "A handler of a different bus is no exception: reset() waits there"
+waiting_reset_blocks_nobody = "Other threads can use the bus while a reset() waits"
+bus_is_free_while_a_handler_is_destroyed = "Other threads can use the bus while a handler is destroyed"
+bus_destructor_waits = "The bus destructor waits for handlers on other threads"
+handler_destroys_bus_used_by_other_thread = "A handler can destroy the bus while another thread runs a different handler"
+hammer = "Four threads subscribe, publish and unsubscribe at full speed without an error"
+tsan_threads = "The threaded checks also pass under ThreadSanitizer"

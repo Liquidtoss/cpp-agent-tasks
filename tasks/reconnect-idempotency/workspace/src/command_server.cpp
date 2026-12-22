@@ -4,8 +4,8 @@
 
 namespace hostlink {
 
-CommandServer::CommandServer(MachinePort& port, Executor& executor, const Clock& clock)
-    : port_(port), executor_(executor), clock_(clock) {}
+CommandServer::CommandServer(MachinePort& port, Executor& executor, Journal& journal, const Clock& clock)
+    : port_(port), executor_(executor), journal_(journal), clock_(clock) {}
 
 void CommandServer::tick() {}
 
