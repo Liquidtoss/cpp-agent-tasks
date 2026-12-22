@@ -1,0 +1,132 @@
+{
+  "task": "arbiter-stuck-owner",
+  "agent": "claude-code",
+  "backend": "docker",
+  "started": "2026-12-18T19:49:18",
+  "agent_run": {
+    "agent": "claude-code",
+    "returncode": 0,
+    "seconds": 87.1,
+    "timed_out": false,
+    "final_message": "I've reworked `LiftArbiter` to cover all three field reports. The normal build passes `ctest` (the existing basic test and my new one), and so do the AddressSanitizer/UBSan and ThreadSanitizer builds. I changed only `include/lift/arbiter.hpp`, `src/arbiter.cpp` and the new test file, and nothing is committed.\n\n## What changed\n\n**First come, first served (report 1).** Each stacker blocked in `claim()` joins a queue. When the lift is freed, it goes straight to the stacker at the front of the queue, and the lift is never left free for others to race for. A stacker arriving late can no longer jump ahead. If the stacker that already holds the lift calls `claim()`, it returns at once.\n\n**Leases and recovery (report 2).** The constructor now takes the lease length (default 2 s). `heartbeat(id)` restarts the lease for the holder and returns `false` for anyone else. `poll()` never waits: it takes the lock briefly, and if more than the lease has passed it takes the lift away, raises `LIFT_LEASE_EXPIRED` and hands the lift to the next waiting stacker. Exactly the lease length still counts as valid. The message reads \"Stacker N lost the lift: no heartbeat within X ms\".\n\n**Stale releases (report 3).** `release()` now returns `bool`. It only frees the lift when the caller actually holds it; otherwise it returns `false` and leaves the grant alone. If the caller lost the lift through expiry and hasn't called `claim()` since, it also raises `LIFT_STALE_RELEASE`.\n\n**Faults** are always raised after the lock is released, as `CONTRIBUTING.md` requires. The new test's fault log reads `holder()` and `waiting()` from inside `raise()` to check this.\n\n**Tests** (`tests/test_arbiter_lease.cpp`) cover:\n- FIFO order, including a late claimer not jumping the queue\n- re-claim by the holder, and releases by a non-holder or a second release\n- heartbeat, and the exact lease boundary (passing at exactly the lease, expiring 1 ns later)\n- recovery from a faulted holder, and the stale-release fault\n- four `Stacker`s under load with a poll thread running, checking that two stackers never hold the lift at once\n\n## Before you deploy\n\n`src/stacker.cpp` doesn't send heartbeats yet. Once the control loop calls `poll()`, any tray move longer than the lease (2 s by default) will have the lift taken away mid-move. Either the motion team adds heartbeats first, or the lift is built with a lease longer than the slowest move until they do.\n\n## Decisions the ticket doesn't settle\n\n1. **Re-claim doesn't renew the lease.** A `claim()` by the holder keeps the grant and leaves its lease unchanged; only `heartbeat()` restarts it.\n2. **The stale-release fault is raised once.** The first stale `release()` raises it and clears the mark, so later stale releases just return `false`. A new `claim()` also clears it.\n3. **No fault for other wrong releases.** A `release()` by a stacker that never held the lift, or a second release, returns `false` silently.\n4. **A lease starts at the handoff**, not when the waiting stacker's thread wakes up.\n5. **Same-ID waiters are queued separately.** If two threads with the same ID both wait in `claim()`, each gets its own place in the queue. No such case was specified.\n6. **Lease values aren't checked.** A zero or negative lease is accepted as is.\n\nThe `build/` directory is untracked and the repository has no `.gitignore` entry for it.",
+    "model": "claude-opus-5-5",
+    "agent_version": "2.1.352",
+    "turns": 5,
+    "cost_usd": 0.3274884
+  },
+  "grade": {
+    "passed": true,
+    "score": 1.0,
+    "checks": [
+      {
+        "name": "protected_files",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "build",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "fifo_order",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "reclaim_by_holder",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "heartbeat_extends",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "lease_exact_boundary",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "expiry_grants_next_waiter",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "expiry_no_waiters",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "stale_release_rejected",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "release_by_non_holder",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "release_grants_next",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "heartbeat_non_holder",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "lease_restarts_on_grant",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "reentrant_fault_log",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "poll_does_not_block",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "stale_flag_cleared_after_reclaim",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "default_lease_two_seconds",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "stacker_transfer",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "slow_waiter_loses_grant",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "tsan_build",
+        "passed": true,
+        "detail": ""
+      },
+      {
+        "name": "stress_tsan",
+        "passed": true,
+        "detail": ""
+      }
+    ],
+    "seconds": 9.9,
+    "grader_timed_out": false,
+    "unexpected_checks": []
+  },
+  "requested_model": "claude-opus-5-5"
+}
