@@ -17,11 +17,13 @@ import json
 import os
 import re
 import statistics
+import subprocess
 import tempfile
 import time
 import tomllib
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -30,7 +32,7 @@ from .task import Task
 
 API_URL = "https://api.anthropic.com/v1/messages"
 API_VERSION = "2026-10-21"
-DEFAULT_MODEL = "claude-opus-5-5"
+DEFAULT_MODEL = "claude-opus-5-6"
 DEFAULT_RUNS = 3
 MAX_SCORE = 2
 
@@ -219,6 +221,50 @@ class AnthropicJudge:
         return texts[0]
 
 
+class ClaudeCodeJudge:
+    """Calls Claude Code headless with no tools, so a Claude subscription can pay for judging."""
+
+    env_key = "CLAUDE_CODE_OAUTH_TOKEN"
+
+    def __init__(self, timeout: float = 900, attempts: int = 4, max_budget_usd: float = 2.0):
+        if not os.environ.get(self.env_key):
+            raise SystemExit(f"set {self.env_key} to run the rubric judge with Claude Code")
+        self.timeout, self.attempts, self.max_budget_usd = timeout, attempts, max_budget_usd
+        self.usage: list[dict] = []
+
+    def _argv(self, body: dict) -> list[str]:
+        output = body["output_config"]
+        argv = ["claude", "-p", "--model", body["model"], "--system-prompt", body["system"],
+                "--tools", "", "--json-schema", json.dumps(output["format"]["schema"]),
+                "--output-format", "json", "--no-session-persistence", "--setting-sources", "",
+                "--strict-mcp-config", "--max-budget-usd", str(self.max_budget_usd)]
+        return argv + (["--effort", output["effort"]] if "effort" in output else [])
+
+    def __call__(self, body: dict) -> str:
+        error = ""
+        for attempt in range(1, self.attempts + 1):
+            if attempt > 1:
+                time.sleep(15 * 2 ** (attempt - 1))
+            try:
+                with tempfile.TemporaryDirectory() as empty:
+                    run = subprocess.run(self._argv(body), input=body["messages"][0]["content"], cwd=empty,
+                                         capture_output=True, text=True, timeout=self.timeout)
+                reply = json.loads(run.stdout)
+            except (json.JSONDecodeError, subprocess.TimeoutExpired) as e:
+                error = str(e)[:500]
+                continue
+            self.usage.append({"cost_usd": reply.get("total_cost_usd") or 0.0})
+            if not reply.get("is_error") and reply.get("structured_output") is not None:
+                return json.dumps(reply["structured_output"])
+            error = str(reply.get("result") or reply.get("subtype"))[:500]
+        raise JudgeError(f"Claude Code gave no judgment in {self.attempts} attempts: {error}")
+
+
+def make_judge() -> "AnthropicJudge | ClaudeCodeJudge":
+    """The judge for the credential that is set; the subscription comes first, as for agent runs."""
+    return ClaudeCodeJudge() if os.environ.get(ClaudeCodeJudge.env_key) else AnthropicJudge()
+
+
 def parse_judgment(text: str, items: list[RubricItem]) -> dict[int, dict]:
     """Check the judge's JSON: every item exactly once, score 0-2, non-empty evidence."""
     try:
@@ -293,13 +339,26 @@ def combined_score(procedural: float, rubric: float, weight: float = RUBRIC_WEIG
     return round((1 - weight) * procedural + weight * rubric, 4)
 
 
+def judge_once(judge: Judge, body: dict, items: list[RubricItem], attempts: int = 3) -> dict[int, dict]:
+    """One judgment. A reply that breaks the format is asked for again; its scores are never used."""
+    for attempt in range(1, attempts + 1):
+        reply = judge(body)
+        try:
+            return parse_judgment(reply, items)
+        except JudgeError:
+            if attempt == attempts:
+                raise
+    raise AssertionError("unreachable")
+
+
 def judge_bundle(task: Task, diff: str, final_message: str, judge: Judge,
                  model: str = DEFAULT_MODEL, runs: int = DEFAULT_RUNS, effort: str | None = None,
                  procedural_score: float | None = None) -> RubricResult:
     """Judge one diff and final message `runs` times; report medians and disagreements."""
     items = parse_rubric((task.root / "rubric.md").read_text())
     body = build_request(task, diff, final_message, model, effort)
-    judgments = [parse_judgment(judge(body), items) for _ in range(runs)]
+    with ThreadPoolExecutor(runs) as pool:
+        judgments = list(pool.map(lambda _: judge_once(judge, body, items), range(runs)))
     results = []
     for item in items:
         scores = [j[item.id]["score"] for j in judgments]
@@ -345,6 +404,10 @@ def judge_trial(trial_dir: Path, judge: Judge, model: str = DEFAULT_MODEL,
 #   [mutants.raise_under_lock]
 #   message = "reference_message.md"     # same message: the judge must read the code
 #   max = { "2" = 0 }
+#
+#   [messages.silent]                    # the reference's code with another final message
+#   message = "silent_message.md"
+#   max = { "4" = 0 }
 
 
 def qa_bundle(task: Task, mutant: str | None) -> str:
@@ -366,6 +429,7 @@ def qa_cases(task: Task) -> list[tuple[str, str | None, dict]]:
     data = tomllib.loads(path.read_text())
     cases = [("reference", None, data["reference"])]
     cases += [(f"mutant:{name}", name, spec) for name, spec in data.get("mutants", {}).items()]
+    cases += [(f"message:{name}", None, spec) for name, spec in data.get("messages", {}).items()]
     return cases
 
 

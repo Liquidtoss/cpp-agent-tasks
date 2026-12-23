@@ -1,12 +1,14 @@
 """Tasks live in tasks/<id>/ and are described by task.toml."""
 from __future__ import annotations
 
+import os
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-TASKS_DIR = REPO_ROOT / "tasks"
+# HARNESS_TASKS_DIR runs the same commands on another set of tasks, such as a private one.
+TASKS_DIR = Path(os.environ.get("HARNESS_TASKS_DIR") or REPO_ROOT / "tasks")
 
 # Checks every task must declare: the harness runs the first, the grader must report the second.
 REQUIRED_CHECKS = ("protected_files", "build")

@@ -4,7 +4,7 @@
   validate [TASK ...] [--runs N]        grader QA (reference passes, starter and mutants fail)
   run TASK --agent AGENT [--trials N]   run an agent and grade each trial
   report RUN_DIR                        summarize a run directory
-  rubric TRIAL_DIR ... [--runs N]       LLM rubric grading of finished trials (needs ANTHROPIC_API_KEY)
+  rubric TRIAL_DIR ... [--runs N]       LLM rubric grading of finished trials (needs CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY)
   rubric-qa [TASK ...] [--runs N]       rubric QA: the judge scores the reference high and mutants low
 """
 from __future__ import annotations
@@ -93,18 +93,23 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "rubric":
-        judge = rubric.AnthropicJudge()
+        judge = rubric.make_judge()
         dirs = []
         for d in args.trials:
             dirs += [d] if (d / "result.json").is_file() else sorted(d.glob("trial-*"))
+        failed = 0
         for d in dirs:
-            rubric.print_result(str(d), rubric.judge_trial(d, judge, args.model, args.runs, args.effort))
-        return 0
+            try:
+                rubric.print_result(str(d), rubric.judge_trial(d, judge, args.model, args.runs, args.effort))
+            except rubric.JudgeError as e:  # keep the judgments of the other trials
+                print(f"  {d}: NOT JUDGED: {e}")
+                failed += 1
+        return 1 if failed or not dirs else 0
 
     if args.command == "rubric-qa":
         tasks = ([find(t) for t in args.tasks] if args.tasks
                  else [t for t in all_tasks() if (t.root / "rubric_qa").is_dir()])
-        judge = rubric.AnthropicJudge()
+        judge = rubric.make_judge()
         results = [rubric.rubric_qa(t, judge, args.model, args.runs, args.effort,
                                     args.keep / t.id if args.keep else None) for t in tasks]
         return 0 if all(results) else 1

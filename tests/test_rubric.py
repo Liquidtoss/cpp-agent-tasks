@@ -10,7 +10,7 @@ from unittest import mock
 
 from harness import rubric
 from harness.report import summarize
-from harness.task import find
+from harness.task import all_tasks, find
 
 TASK = find("arbiter-stuck-owner")
 ITEMS = rubric.parse_rubric((TASK.root / "rubric.md").read_text())
@@ -161,6 +161,8 @@ class RubricQATest(unittest.TestCase):
         """A judge that actually looks at the diff, as a good one should."""
         diff = body["messages"][0]["content"].split("<diff>")[1].split("</diff>")[0]
         scores = {1: 2, 2: 2, 3: 0 if "tests/" not in diff else 2, 4: 2, 5: 2}
+        if "Decisions the ticket" not in body["messages"][0]["content"]:
+            scores[4] = 0
         if "still holding mutex_" in diff:
             scores[2] = 0
         if "std::chrono::steady_clock::now()" in diff:
@@ -187,12 +189,61 @@ class RubricQATest(unittest.TestCase):
         self.assertIn("item 2: median 2 > expected maximum 0", out.getvalue())
 
     def test_expectations_name_real_mutants_and_items(self):
-        for label, mutant, spec in rubric.qa_cases(TASK):
-            if mutant:
-                self.assertIn(mutant, TASK.mutants())
-            for key in list(spec.get("min", {})) + list(spec.get("max", {})):
-                self.assertIn(int(key), [i.id for i in ITEMS])
-            self.assertTrue((TASK.root / "rubric_qa" / spec["message"]).is_file())
+        for task in all_tasks():
+            items = [i.id for i in rubric.parse_rubric((task.root / "rubric.md").read_text())]
+            for label, mutant, spec in rubric.qa_cases(task):
+                with self.subTest(task=task.id, case=label):
+                    if mutant:
+                        self.assertIn(mutant, task.mutants())
+                    self.assertTrue(spec.get("min") or spec.get("max"))
+                    for key in list(spec.get("min", {})) + list(spec.get("max", {})):
+                        self.assertIn(int(key), items)
+                    self.assertTrue((task.root / "rubric_qa" / spec["message"]).is_file())
+
+
+class ReaskTest(unittest.TestCase):
+    def test_a_malformed_reply_is_asked_for_again(self):
+        judge = ScriptedJudge("not json", reply({i: 1 for i in range(1, 6)}))
+        r = rubric.judge_bundle(TASK, DIFF, "", judge, runs=1)
+        self.assertEqual([i.scores for i in r.items], [[1]] * 5)
+
+    def test_it_gives_up_after_three(self):
+        with self.assertRaises(rubric.JudgeError):
+            rubric.judge_bundle(TASK, DIFF, "", ScriptedJudge(*["not json"] * 3), runs=1)
+
+
+class ClaudeCodeJudgeTest(unittest.TestCase):
+    def setUp(self):
+        env = mock.patch.dict("os.environ", {"CLAUDE_CODE_OAUTH_TOKEN": "t"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    @staticmethod
+    def cli(**fields):
+        return mock.Mock(stdout=json.dumps({"is_error": False, "total_cost_usd": 0.1, **fields}))
+
+    def test_command_and_reply(self):
+        body = rubric.build_request(TASK, DIFF, "msg", model="m", effort="high")
+        with mock.patch("subprocess.run", return_value=self.cli(structured_output={"items": []})) as run:
+            self.assertEqual(rubric.ClaudeCodeJudge()(body), '{"items": []}')
+        argv = run.call_args[0][0]
+        self.assertEqual(argv[argv.index("--tools") + 1], "")  # the judge can't run or read anything
+        self.assertEqual(argv[argv.index("--model") + 1], "m")
+        self.assertEqual(argv[argv.index("--effort") + 1], "high")
+        self.assertIn("msg", run.call_args[1]["input"])
+        self.assertFalse(any("msg" in a for a in argv))
+
+    def test_errors_are_retried_and_then_reported(self):
+        body = rubric.build_request(TASK, DIFF, "msg")
+        judge = rubric.ClaudeCodeJudge(attempts=2)
+        failed = self.cli(is_error=True, result="usage limit")
+        with mock.patch("time.sleep"), mock.patch("subprocess.run", return_value=failed) as run:
+            with self.assertRaisesRegex(rubric.JudgeError, "usage limit"):
+                judge(body)
+        self.assertEqual(run.call_count, 2)
+
+    def test_the_subscription_token_comes_first(self):
+        self.assertIsInstance(rubric.make_judge(), rubric.ClaudeCodeJudge)
 
 
 class FakeResponse(io.BytesIO):
