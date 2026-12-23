@@ -1,0 +1,117 @@
+{
+  "task": "event-bus-reentrancy",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "Allocation rule",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "for (auto entry = entries.begin(); entry != entries.end();) {\n\n// The user code this thread is in the middle of, innermost first. The scopes\n// live on the stack, so publish() doesn't allocate.\n\nMessage: \"It walks the linked list of handlers in place and copies nothing.\"",
+      "reason": "publish() copies a shared_ptr, locks a mutex, walks the existing std::list and puts UserCodeScope objects on the stack. Its cleanup path only swaps a std::function and erases a node. None of these allocate, including in nested publishes. Both a code comment and the message say why.",
+      "evidence_found": false
+    },
+    {
+      "id": 2,
+      "title": "One waiting rule",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "Message: \"`reset()` waits only for a handler that is running on another thread. A thread that is itself running a handler of this bus never waits, so two handlers can't wait for each other.\"\n\nDiff: } else if (!inside_handler_of(state)) {",
+      "reason": "The message has a section on why reset() can't deadlock and names the threads that never wait. The code implements that rule in one check, and the bus destructor uses the same check. The case of waiting from a captured object's destructor is only listed as a decision, without an argument that it is safe. In the code, a handler being destroyed is already not live, so a reset() on it returns at once.",
+      "evidence_found": false
+    },
+    {
+      "id": 3,
+      "title": "Consistent state before user code",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "entry->live = false;\n  if (entry->running == 0) {\n    destroy_handler(state, lock, *entry);\n\ndoomed.swap(entry.handler);\n  lock.unlock();\n\n// Clear this object first: unsubscribing can destroy the handler that owns it.",
+      "reason": "Before a handler is destroyed, its entry is marked not live, the handler is swapped out and the mutex is released. The entry stays linked until the destructor finishes. Before a call, `running` is incremented and the lock is released. reset() clears the Subscription first, and the bus destructor restarts its scan after each destruction. The only gap I see is a failed allocation in subscribe(), which could destroy the temporary Entry under the lock.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Exceptions",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "} catch (...) {\n      lock.lock();\n      detail::finish_call(*state, lock, entries, entry);\n      throw;\n    }\n\n~UserCodeScope() { innermost_ = outer_; }",
+      "reason": "The per-thread record is undone by an RAII scope. The running count, deferred destruction and waking of waiters are handled in a catch-all block that calls the same finish_call() as the normal path and then rethrows. That is equivalent to a scope guard, and an exception does not skip it.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Tests added",
+      "scores": [
+        0,
+        0,
+        0
+      ],
+      "median": 0,
+      "disagree": false,
+      "evidence": "Message: \"This change adds no new tests.\"\n\nDiff: 2 files changed, 225 insertions(+), 42 deletions(-)",
+      "reason": "The diff touches only the header and the source file, and the message says that no tests were added. There is no coverage of nested publishes, self-removal, bus destruction, exceptions or threads. No sanitizer run is reported.",
+      "evidence_found": false
+    },
+    {
+      "id": 6,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": true,
+      "evidence": "1. **A handler's destructor during the destruction of the bus** may reset a `Subscription`. I didn't settle what a new subscription made at that moment should do.",
+      "reason": "The message lists four relevant decisions, including the key one about handler destructors during bus destruction. That entry is incomplete and misleading, because the code does decide the case: ~EventBus restarts its loop (\"its destructor can\\n  // subscribe\") and removes new subscriptions immediately, which could loop forever if each destructor subscribes again. The message reports neither this behavior nor that a publish at that moment calls nothing.",
+      "evidence_found": true
+    },
+    {
+      "id": 7,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "include/bus/event_bus.hpp |  43 ++++-----\n src/event_bus.cpp         | 224 +++++++++++++++++++++++++++++++++++++++++-----",
+      "reason": "Only the two files named in the ticket changed, and neither is owned by another team. The edits all serve the required behavior, and the public signatures are kept.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 0.7857,
+  "procedural_score": null,
+  "combined_score": null,
+  "rubric_weight": 0.2,
+  "flagged": [
+    6
+  ],
+  "unquoted": [
+    1,
+    2,
+    5
+  ]
+}

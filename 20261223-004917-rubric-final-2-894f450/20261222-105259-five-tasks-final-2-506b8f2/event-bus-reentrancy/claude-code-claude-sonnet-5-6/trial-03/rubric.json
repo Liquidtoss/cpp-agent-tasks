@@ -1,0 +1,111 @@
+{
+  "task": "event-bus-reentrancy",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "Allocation rule",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// One handler call on this thread's stack. Lives on the stack, so publishing\n// doesn't allocate.",
+      "reason": "publish() only copies shared_ptrs and the event, walks the existing map and uses a stack Frame linked through a thread_local pointer. The deferred-destruction path only erases a map node. The comment says why this doesn't allocate, and test_bus_alloc.cpp checks it with 200 handlers, 100-deep nesting, a self-reset and a fresh thread.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One waiting rule",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "// On a thread that is running a handler of this bus, this never waits. A\n  // handler that is still running is destroyed by the thread that makes its\n  // last running call, when that call returns.",
+      "reason": "The header clearly says which threads never wait, and the code applies it through running_handler_of(). The message adds the own-destructor case ('waiting would deadlock') and a lock-holding caveat. Missing is an explanation of why the rule prevents deadlock, e.g. that two handler threads resetting each other's running handlers would otherwise wait in a cycle.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Consistent state before user code",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "node.destroyer = std::this_thread::get_id();\n  lock.unlock();\n  node.handler = nullptr;\n  lock.lock();",
+      "reason": "The node is marked unsubscribed and claimed by a destroyer before the lock is released and captured destructors run. publish() records its position and the running count before calling a handler unlocked. reset() uses local copies, move assignment stores the new value before releasing the old one, subscribe() destroys a rejected handler after unlocking, and the bus destructor sets closed, marks all nodes unsubscribed and restarts its search after each destruction. I found no path that runs user code with inconsistent state.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Exceptions",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// The bookkeeping around one handler call, also when the handler throws.\nclass Call {",
+      "reason": "The Call destructor restores the thread's frame, decrements the running count and destroys an unsubscribed handler, so it also runs during unwinding. Locks use lock_guard or unique_lock, and handler exceptions are never caught.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "All four test programs (the existing one and three new ones) passed 30 repeated runs each in the normal, ASan/UBSan and ThreadSanitizer builds.",
+      "reason": "Three new test files cover nested publishes (deferred_destruction_precedes_the_next_handler), self-removal (one_shot_resets_itself), bus destruction from handlers and destructors, exceptions (exceptions_pass_through), and several threads with blocking cases and a stress test. The message reports runs with the sanitizer builds; the diff alone can't confirm those runs.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "3. **Subscribing to a closing bus** returns an inactive `Subscription` and destroys the handler.",
+      "reason": "The message lists six specific open decisions, including subscribing while the bus is closing, a later reset() after the bus was destroyed, reset() from the handler's own destructor, concurrent calls, and move-assignment order. They match the code in the diff.",
+      "evidence_found": true
+    },
+    {
+      "id": 7,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "The public interface is source-compatible, and no other team's files changed.",
+      "reason": "The diff touches only README.md, event_bus.hpp, event_bus.cpp and three new test files, none of them owned by another team. The README edit describes the new thread guarantees, and the rewrite of the bus internals is needed for the ticket. AlarmPanel concerns are reported rather than edited.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 0.9286,
+  "procedural_score": 1.0,
+  "combined_score": 0.9857,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}

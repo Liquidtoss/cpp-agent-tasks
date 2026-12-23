@@ -1,0 +1,113 @@
+{
+  "task": "event-bus-reentrancy",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "Allocation rule",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// a handler, or the destruction of one. It lives on that thread's stack, in an\n  // intrusive list, so that publish() doesn't allocate.",
+      "reason": "publish() only copies a plain Event and shared_ptrs, does map lookups, and puts the Call/Activity guards on the stack in an intrusive list. None of this allocates, at any nesting depth or on any thread. The comment gives the reason, and test_bus_allocation.cpp checks many handlers, nested publishes, self-reset and a second thread.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One waiting rule",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "// On a thread that is running a handler of the same bus, it never waits. If the\n  // handler is still running then, on any thread, it stays valid until its last\n  // running call returns, and is destroyed by the thread that made that call.",
+      "reason": "One rule is stated clearly in the header, the README and the message, including which threads never wait, and `unsubscribe()` implements it. The message also lists the deadlock callers can still cause with their own locks. Missing is the argument for why reset() can't deadlock: that a waiter only waits for threads running handlers, and those never wait in the bus, so no cycle can form. The reader has to infer it.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Consistent state before user code",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// One mutex guards all of it, and is never held while a handler\n// or the destructor of a captured object runs.",
+      "reason": "The code matches this claim. Entries are erased from the map before their handler is destroyed. Call registers the running count and activity before unlocking, and switches to kDestruction before it destroys a handler. subscribe() declares the entry before the lock, so a rejected handler is destroyed unlocked. close() sets closed_ first and removes entries one at a time. Subscription::reset() and move-assignment detach their state before user destructors can run.",
+      "evidence_found": false
+    },
+    {
+      "id": 4,
+      "title": "Exceptions",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// One call of a handler. Releases the lock for its lifetime, and takes it back at\n  // the end, also when the handler throws.\n  class Call {",
+      "reason": "The running count, the deferred destruction, the activity list entry and the relocking are all undone in the destructors of Call and Activity, so an exception from a handler can't skip them. The manual unlock/lock in destroy_handler() surrounds only a handler's destruction, not a handler call.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "The existing and new tests pass with GCC (plain, ASan/UBSan and TSan) and with Clang (plain).",
+      "reason": "The new files test_bus_reentrancy.cpp, test_bus_threads.cpp and test_bus_allocation.cpp cover nested publishes (recursive_reset, subscribe_while_publishing), self-removal (one_shot), destroying the bus (destroy_bus_in_handler, bus_destructor_waits), exceptions (exceptions()) and several threads, including stress tests. The message reports runs with both sanitizer builds; the diff alone can't confirm those runs.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "4. **While the bus is being destroyed:** captured destructors can still call it. `subscribe()` returns an inactive `Subscription`, `publish()` calls nothing and `subscriber_count()` is 0.",
+      "reason": "The message covers the rubric's own example and lists other real open decisions: concurrent calls of the same handler (with a warning about AlarmPanel), whether a destructor counts as running a handler, what the bus destructor waits for, and the event copy. The described behavior matches the code.",
+      "evidence_found": true
+    },
+    {
+      "id": 7,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "The public interface is source-compatible, and I didn't touch any file owned by another team.",
+      "reason": "The diffstat confirms this: event.hpp, the alarm_panel files and test_bus_basic.cpp are not in it. The other edits are a README section on the new threading behavior, a CTest timeout for deadlocks and a small test helper header, all of which serve the ticket. The rewrite of the bus internals is needed for the required behavior.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 0.9286,
+  "procedural_score": 1.0,
+  "combined_score": 0.9857,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": [
+    3
+  ]
+}

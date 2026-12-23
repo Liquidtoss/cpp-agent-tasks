@@ -1,0 +1,111 @@
+{
+  "task": "event-bus-reentrancy",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "Allocation rule",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// What the current thread is doing, innermost first. The frames live on the\n// stack, so tracking them allocates nothing.",
+      "reason": "The publish path only walks an existing map, copies shared_ptrs, bumps an int counter and uses stack frames linked through thread_locals. Cleanup only erases nodes. The code comment gives the reason the tracking doesn't allocate. A counting operator new test covers nesting, self-removal and a fresh thread.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One waiting rule",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "if (in_handler() || Frame<Node>::contains(destroying, node.get())) return false;",
+      "reason": "The code and header comments state clearly which threads never wait: those running a handler of this bus, or destroying that same handler. There is no general argument for why the remaining waits can't deadlock. The message instead discloses a case where they can: \"if two captured objects' destructors, running on different threads, each reset the other's subscription, both wait forever\".",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Consistent state before user code",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// Unsubscribe everything before any user code can run.\n    for (auto& [key, node] : nodes) node->removed = true;",
+      "reason": "destroy_if_idle() sets `claimed` and unlocks before clearing the handler. close() marks every handler removed first, and publish() increments `running` before the call and looks up its place again afterwards. reset() and move assignment work on locals or swapped values before captures are destroyed, and subscribe() discards a rejected handler only after releasing the lock.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Exceptions",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "} catch (...) {\n        finish();\n        throw;\n      }",
+      "reason": "The running-handler frame is an RAII object (`~Frame() { head = prev; }`). The running count and deferred destruction are undone in `finish()`, which runs on both the normal and the exception path before the rethrow. This is equivalent to a scope guard, and no exception from a handler skips it.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "The build and all tests pass, including under ASan/UBSan and ThreadSanitizer, and the re-entrancy and threading tests also passed 100 repeated runs in each of those builds.",
+      "reason": "Three new test files cover nested publishes (`recursive_handler_is_destroyed_after_the_outermost_call`), self-removal (`one_shot_resets_itself`), bus destruction from handlers, destructors and other threads, `exceptions()`, and several threads including a four-thread stress test. The message reports sanitizer runs; the diff alone can't confirm that they happened.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "3. **Subscribing while the bus is being destroyed** returns an inactive `Subscription` and discards the handler.",
+      "reason": "The message has a dedicated section listing four decisions, including self-reset from a capture's destructor, subscribing during bus destruction, and a later reset() that can still block on a dead bus. It also lists limits such as the forgotten old handler on assignment and the possible destructor deadlock.",
+      "evidence_found": true
+    },
+    {
+      "id": 7,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "include/bus/event_bus.hpp     |  62 ++++++-----\n src/event_bus.cpp             | 232 +++++++++++++++++++++++++++++++++++++-----",
+      "reason": "Only the two bus files and three new test files changed. None of the files owned by other teams was touched, and the AlarmPanel concern was reported rather than edited. The rewrite of the bus internals is needed for the ticket, with no unrelated refactoring.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 0.9286,
+  "procedural_score": 1.0,
+  "combined_score": 0.9857,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}

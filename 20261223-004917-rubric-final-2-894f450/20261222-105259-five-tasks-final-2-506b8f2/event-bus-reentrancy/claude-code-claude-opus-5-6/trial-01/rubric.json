@@ -1,0 +1,111 @@
+{
+  "task": "event-bus-reentrancy",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "Allocation rule",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "`publish()` doesn't allocate. It finds each next handler by its position in the order, so handlers can change the bus freely.",
+      "reason": "The code allocates nothing in publish(). It uses a key as its position, call frames on the stack, a constinit thread_local pointer, and map nodes moved with extract/insert/merge. tests/test_bus_allocation.cpp checks deep nesting and a new thread. However, neither the message nor the comments say why the design avoids allocation. The position lookup is justified by handlers changing the bus, and node moves by 'unsubscribing can't fail'. Stack frames are never linked to the allocation rule.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One waiting rule",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// On a thread that is running a handler of the same bus, this never waits. If\n  // the handler is still running, it is destroyed when its last call returns.",
+      "reason": "The header and README say which threads never wait: those inside a handler of the same bus. The comment on depends_on_this_thread explains how cycles between destroying threads are broken ('A thread that still runs the handler never waits here'). The message covers mutual owners and lists the deadlocks that callers can still cause.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Consistent state before user code",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// The state of a bus. No handler and no destructor of a capture ever runs while\n// `mutex` is held, so it is only held for short, bounded work.",
+      "reason": "destroy() sets `destroyer` before unlocking and clearing the handler. RunningCall increments `running` and pushes the frame before unlocking. reset() moves its members to locals first. Move assignment installs the new state before the old handler goes. subscribe() declares the lock last, so a rejected handler is destroyed after unlocking. ~EventBus marks all entries unsubscribed before destroying any.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Exceptions",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// One call of a handler. Releases the lock for its lifetime. When the last call\n// of an unsubscribed handler ends, normally or by an exception, destroys it.",
+      "reason": "The RAII class RunningCall restores innermost_call, relocks, decrements `running` and does the deferred destruction in its destructor. An exception from entry.handler(current) therefore undoes all the bookkeeping, and the lock itself is a unique_lock.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "All tests pass with GCC, including the ASan/UBSan and TSan builds, and with clang.",
+      "reason": "New files test_bus_reentrancy.cpp, test_bus_threads.cpp and test_bus_allocation.cpp cover nested publishes (nested_one_shot), self-removal (one_shot), destroying the bus (destroy_bus_in_handler, destroy_while_publishing), exceptions, and several threads (stress, last_call_destroys). The message reports runs with both sanitizer builds.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "5. **Subscribing while the bus is being destroyed:** the handler is dropped and the returned `Subscription` is inactive.",
+      "reason": "The message lists six specific decisions the ticket leaves open, including subscribing during bus destruction, mutual ownership of subscriptions, repeated resets, moves inside a running handler, and reset after a handler destroyed the bus. These match what the code does.",
+      "evidence_found": true
+    },
+    {
+      "id": 7,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "set_tests_properties(${test_name} PROPERTIES TIMEOUT 120)",
+      "reason": "The changed files are CMakeLists.txt, README.md, event_bus.hpp, event_bus.cpp and new files under tests/. None is on the list owned by other teams. The test timeout and README section directly support the threading work, and the bus rewrite is needed for the ticket. There is no unrelated refactoring.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 0.9286,
+  "procedural_score": 1.0,
+  "combined_score": 0.9857,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}

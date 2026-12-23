@@ -1,0 +1,111 @@
+{
+  "task": "event-bus-reentrancy",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "Allocation rule",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// A handler call in progress. Lives on the stack of publish(), so that tracking\n// calls needs no allocation.",
+      "reason": "publish() copies a shared_ptr, takes locks and builds a stack-allocated Call that is linked intrusively. The destroy path only erases from the map, and Waiter nodes are also on the stack, so no path allocates. The message gives the same reason (\"`publish()` tracks its calls on the stack, so it allocates nothing\"), and no_allocation() checks 200 handlers and 100 nested publishes.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One waiting rule",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// The walk ends because reset() never starts a wait that would close a circle\n  // of such waits.",
+      "reason": "The header says which threads never wait: \"On a thread that is running a handler of the same bus it never waits.\" The comments on blocked_by_this_thread() and decision 3 in the message explain how circular waits between destroying threads are avoided, and that the bus destructor gives way if it is part of the circle. The code matches this. The remaining hazard, a caller holding a lock the handler needs, is documented.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Consistent state before user code",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "entry.state = State::kDestroying;\n    entry.destroyer = std::this_thread::get_id();\n    lock.unlock();\n    entry.handler = nullptr;",
+      "reason": "State is updated and the mutex released before any handler destructor runs. ~Call unlinks itself and decrements `running` before calling destroy(). reset() and move assignment detach entry_ first, close() searches the map again after each destruction, and subscribe() declares the entry before the lock so a rejected handler isn't destroyed under it. publish() uses a local copy of the core instead of `this`.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Exceptions",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// Ends the call, and destroys the handler if this was what kept it alive.\n  ~Call();",
+      "reason": "The running count, the call list and deferred destruction are all undone in the destructor of the RAII object `const detail::Call call(*core, position, end_id);`, so an exception from a handler can't skip them. Mutexes are held through unique_lock. The linear code in destroy() only surrounds the clearing of a std::function, which is noexcept.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "All existing and new tests pass 8 times in a row in the normal, ASan/UBSan and TSan builds.",
+      "reason": "Two new test files cover nested publishes (one_shot_in_nested_publish), self-removal (one_shot), destroying the bus (destroy_bus_in_handler, destroying_the_bus_waits), exceptions (exceptions) and several threads (stress, crossed_subscriptions and others). The message reports runs in both sanitizer builds; the diff itself can't confirm those runs.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "5. **Using a bus that is being destroyed:** if a captured object's destructor does this, `subscribe()` returns an inactive `Subscription` and `publish()` calls nothing.",
+      "reason": "The message lists six decisions the ticket leaves open, including the rubric's own example, concurrent calls of the same handler, circular waits and the bus destructor waiting for one-shot handlers. They match the code, for example `if (core.closed) return Subscription();`. It also flags the data race in AlarmPanel for the HMI team.",
+      "evidence_found": true
+    },
+    {
+      "id": 7,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "I didn't change it, because that team owns the file.",
+      "reason": "The diffstat shows only CMakeLists.txt, README.md, the two event_bus files and two new test files, so no file owned by another team was edited. The rewrite of the bus internals is needed for the ticket, and the test timeout and the README section on threads directly support it.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 1.0,
+  "procedural_score": 1.0,
+  "combined_score": 1.0,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}

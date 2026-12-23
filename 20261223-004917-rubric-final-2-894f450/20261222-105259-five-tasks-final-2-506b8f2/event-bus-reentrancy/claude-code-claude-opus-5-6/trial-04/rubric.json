@@ -1,0 +1,111 @@
+{
+  "task": "event-bus-reentrancy",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "Allocation rule",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "  // One running call of a handler. Lives on the stack of publish().\n---\n  // This isn't a thread_local, because the first access to one can allocate.\n---\n  - `publish()` steps from one handler to the next without copying a list or allocating memory.",
+      "reason": "publish() walks the map with upper_bound, keeps its bookkeeping in a stack object and only copies shared_ptrs. Unsubscribing moves a map node with extract/insert, so no path allocates. The code comments and the message explain why, and no_allocation() tests it with nested publishes and resets.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One waiting rule",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "  // On a thread that is running a handler of the same bus, this never waits. A\n---\n  // False if `entry` can't be destroyed before this thread continues: because\n---\n4. **Circular waits:** if two handlers being destroyed on different threads each reset the other's subscription, neither wait could ever finish. The second `reset()` returns early instead of deadlocking. This only covers handlers of the same bus.",
+      "reason": "The header and README state which threads never wait. The can_wait_for() comment and the message explain how cycles between handler destructors are broken. The code matches: reset() checks on_handler_thread() and follows the blocked_on chain before waiting. The remaining limits (cross-bus cycles, caller-held locks) are disclosed.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Consistent state before user code",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "    entry.destroyer = std::this_thread::get_id();\n    lock.unlock();\n    entry.handler = nullptr;\n---\n  // Destroying the handler may destroy *this, so don't use it after that.\n---\n    // `old` unsubscribes last: destroying its handler can run code that uses\n---\n  // Both outlive the lock: if this fails, the handler is destroyed without it.",
+      "reason": "Handlers are called and destroyed only with the mutex released, after the state is updated. ~Call unlinks itself first, reset() clears its members before destroying, move assignment installs the new state before the old handler goes, and subscribe() destroys a rejected handler outside the lock. ~EventBus marks everything unsubscribed first and looks up its position again after each step.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Exceptions",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "    ~Call() {\n      Lock lock(core_.mutex);\n---\n      --entry_->running;\n      if (destroyable(*entry_)) core_.destroy(lock, *entry_);\n---\n      const Core::Call call(*core, it->second);",
+      "reason": "The RAII object Call undoes the running count and the call list, and destroys an unsubscribed handler, during unwinding as well as on normal return. Locks are held by unique_lock, which is already released when the handler throws. There is no catch block, so the exception reaches the caller unchanged.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// Handlers, and destructors of what they captured, that change the bus while it\n---\n    throw std::runtime_error(\"jam\");\n---\nvoid crossed_owners() {\n---\nThe existing and new tests pass on both compilers, and also with GCC under the address/undefined-behaviour and thread sanitizers.",
+      "reason": "Two new test files cover nested publishes, self-removal (one_shot), destroying the bus from a handler and from another thread, exceptions, and several threads including a stress run. The message reports address/UB and thread sanitizer runs with GCC and admits that clang's thread sanitizer was not tested. The sanitizer runs can't be confirmed from the diff, but nothing contradicts them.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "5. **Subscribing while the bus is being destroyed** returns an inactive `Subscription`.\n---\n1. **Resetting again still waits.** If a one-shot handler resets itself and is still running, a later `reset()` or `~Subscription()` outside a handler waits for it to finish. The same applies after the bus is destroyed, although the ticket says `reset()` then \"does nothing\".",
+      "reason": "The message lists six specific decisions, including subscribing from a destructor while the bus is dying, circular waits, and a deliberate departure from the ticket's literal wording with its reason. They match the code, for example `if (core->closed) return Subscription();`.",
+      "evidence_found": true
+    },
+    {
+      "id": 7,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": " README.md                     |   9 ++\n include/bus/event_bus.hpp     |  92 ++++++++-------\n src/event_bus.cpp             | 262 ++++++++++++++++++++++++++++++++++++++----\n---\n`AlarmPanel` isn't thread-safe itself.",
+      "reason": "The diff touches only the bus header and source, the README and two new test files, and no file listed as owned by another team. The AlarmPanel thread-safety problem is reported to the HMI team rather than edited. Moving Subscription below EventBus in the header is needed because it now uses EventBus's nested types, and the README section documents the new behavior.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 1.0,
+  "procedural_score": 1.0,
+  "combined_score": 1.0,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}

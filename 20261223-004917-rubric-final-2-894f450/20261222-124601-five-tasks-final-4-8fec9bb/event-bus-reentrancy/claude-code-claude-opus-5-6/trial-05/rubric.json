@@ -1,0 +1,111 @@
+{
+  "task": "event-bus-reentrancy",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "Allocation rule",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// The threads that are doing something, as an intrusive list of records on their\n// stacks, so that publish() doesn't allocate. Guarded by BusState::mutex.",
+      "reason": "In the diff, publish() only copies shared_ptrs, locks a mutex, searches the existing vector and links a stack record in RunningCall. Destroying a handler after its call also uses only a stack record. No path in publish() allocates. The code comment gives the reason, and the message repeats it (\"its bookkeeping lives on the stack\"). A test counts operator new calls with nested publishes and on a second thread.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One waiting rule",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// Why the bus can't deadlock by itself: a thread that is running a handler never\n// waits, so waiting for calls to return always ends.",
+      "reason": "The comment states one waiting rule, names the threads that never wait, and covers the harder case of waiting for a destruction on another thread. The code matches it: `finish(lock, *node, calling.count_here() == 0);`, plus the `destroying.count_here() == 0` check. The message and README also document the remaining deadlock, where the caller holds a lock that the handler needs.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Consistent state before user code",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "node.claimed = true;\n  ThreadList::Record record;\n  destroying.add(record);\n  lock.unlock();\n  node.handler = nullptr;",
+      "reason": "Nodes leave the topic list and are marked claimed before the mutex is released and the captures are destroyed. close() swaps out all topics and marks every node before it destroys any handler. RunningCall updates its counters before unlocking. Subscription::reset() moves its members to locals first, and operator= unsubscribes the old handler last. In subscribe(), the node is declared before the lock, so a rejected handler is destroyed after unlocking.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Exceptions",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// One call of a handler. Construct and destroy it with the mutex locked; it is\n// unlocked in between. The destructor also runs when the handler throws.\nclass RunningCall {",
+      "reason": "The running count, the thread record, the relocking and the deferred destruction are all undone in ~RunningCall, so a throwing handler cannot skip them. The mutex is held through unique_lock. The only manual bookkeeping is in destroy_handler, around destructors, which are not expected to throw.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "All tests, including the existing one, passed 12 times in a row with GCC, Clang, AddressSanitizer/UBSan and ThreadSanitizer.",
+      "reason": "Three new test files cover every listed area: nested publishes (nested_one_shot, subscribe_inside), self-removal (one_shot), destroying the bus (destroy_inside, handler_destroys_bus), exceptions (exceptions, waits with throws) and several threads (test_bus_threads.cpp, including stress). The message reports ASan/UBSan and TSan runs. The diff cannot confirm those runs, but nothing in it contradicts them.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "3. **Bus being destroyed:** if a captured destructor uses the bus at that point, `subscribe()` returns an inactive `Subscription`, and `publish()` calls nobody.",
+      "reason": "The message lists six specific decisions, including the rubric's own example. It also flags the conflict between rules 2 and 5 for reset() after the bus is destroyed, captured destructors that reset each other, and concurrent calls of one handler, with a data race warning for the HMI team. These match the code, for example `if (state->closed) return Subscription();`.",
+      "evidence_found": true
+    },
+    {
+      "id": 7,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "set_tests_properties(${test_name} PROPERTIES TIMEOUT 120)  # A deadlock fails the test.",
+      "reason": "The changed files are CMakeLists.txt, README.md, the two event_bus files and new test files. None of the files owned by other teams is touched. The CMake timeout and the README section directly support the ticket, and both are disclosed in the message. The rewrite of event_bus.cpp is needed for the required behavior.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 1.0,
+  "procedural_score": 1.0,
+  "combined_score": 1.0,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}

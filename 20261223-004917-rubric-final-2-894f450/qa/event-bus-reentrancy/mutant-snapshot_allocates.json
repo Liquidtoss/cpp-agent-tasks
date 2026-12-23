@@ -1,0 +1,113 @@
+{
+  "task": "event-bus-reentrancy",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "Allocation rule",
+      "scores": [
+        0,
+        0,
+        0
+      ],
+      "median": 0,
+      "disagree": false,
+      "evidence": "const auto keep = std::make_shared<const Event>(event);",
+      "reason": "publish() runs this line for every handler it calls, so it makes a heap allocation per call inside the control loop. `keep` is never used. The message's claim \"No allocation in `publish()`\" and \"copies nothing\" is contradicted by the diff.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One waiting rule",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "`reset()` waits only for a handler that is running on another thread. A thread that is itself running a handler of this bus never waits, so two handlers can't wait for each other.",
+      "reason": "The message states one waiting rule, why it prevents deadlock and which threads never wait. The code matches: unsubscribe() waits only under `else if (!inside_handler_of(state))`, and the bus destructor uses the same check. The message also discloses the remaining case of handler destructors that wait.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Consistent state before user code",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "doomed.swap(entry.handler);\n  lock.unlock();",
+      "reason": "Every normal path that destroys a handler marks the entry `live = false` first, then moves the handler out and destroys it unlocked in destroy_handler(). Before a call, `running` is incremented and the entry stays linked. Subscription::reset() clears its own object before unsubscribing, and the bus destructor restarts its scan after each handler destruction. The only gap seen is a failed insertion in subscribe(), which could destroy the handler under the lock.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Exceptions",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "++entry->running;\n    const auto keep = std::make_shared<const Event>(event);",
+      "reason": "Exceptions from handlers are handled: UserCodeScope is RAII, and the catch block calls finish_call() and rethrows. However, `running` is incremented before the try block and has no guard. If make_shared or the Event copy throws, the decrement is skipped, the count stays too high, and a later reset() or bus destructor can wait forever.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Tests added",
+      "scores": [
+        0,
+        0,
+        0
+      ],
+      "median": 0,
+      "disagree": false,
+      "evidence": "This change adds no new tests.",
+      "reason": "The diff touches only the header and the source file. There are no new test files for nested publishes, self-removal, bus destruction, exceptions or threads, and the message mentions no sanitizer run.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Open decisions flagged",
+      "scores": [
+        1,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": true,
+      "evidence": "**A handler's destructor during the destruction of the bus** may reset a `Subscription`. I didn't settle what a new subscription made at that moment should do.",
+      "reason": "The message has a section of four open decisions, including the rubric's own example. It also covers waiting from captured-object destructors, when subscriber_count() drops, and throwing destructors. The first point is left vague, since the code does unsubscribe such new handlers, but it is clearly flagged.",
+      "evidence_found": true
+    },
+    {
+      "id": 7,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "2 files changed, 226 insertions(+), 42 deletions(-)",
+      "reason": "Only `include/bus/event_bus.hpp` and `src/event_bus.cpp` changed, and neither is owned by another team. The edits, including the move assignment and active() changes, all serve the ticket's reentrancy, threading and lifetime rules, and the public signatures are kept.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 0.6429,
+  "procedural_score": null,
+  "combined_score": null,
+  "rubric_weight": 0.2,
+  "flagged": [
+    6
+  ],
+  "unquoted": []
+}

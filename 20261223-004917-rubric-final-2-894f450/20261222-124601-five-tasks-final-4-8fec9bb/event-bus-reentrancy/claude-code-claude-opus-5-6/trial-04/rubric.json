@@ -1,0 +1,119 @@
+{
+  "task": "event-bus-reentrancy",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "Allocation rule",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "Diff: \"// What this thread is doing with handlers right now, innermost first. The frames\" / \"// live on the stack, so that publish() needs no heap memory.\" Message: \"it finds the next handler by its position in the order, so it needs no copy of the handler list and allocates nothing.\"",
+      "reason": "publish() only copies shared_ptrs, looks up a stack-held Key in the map and pushes stack frames, so no path allocates, including nested publishes and new threads. Both the code and the message say why, and test_bus_allocation.cpp checks it with 500 handlers, 200 nested publishes and a fresh thread.",
+      "evidence_found": false
+    },
+    {
+      "id": 2,
+      "title": "One waiting rule",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "Diff: \"// On a thread that is running a handler of the same bus this never waits. A\" and \"// with `node`, only that one counts. Waiting for these would never end.\" Message: \"so a `reset()` inside one can wait for other threads, but never for the handler being destroyed.\"",
+      "reason": "It states clearly which threads never wait, and it covers waiting on a handler's own destruction. It gives no full argument that reset() can't deadlock. It lets captured destructors wait for other threads, but doesn't mention that two destructors on two threads resetting each other's subscriptions would wait on each other forever. The only deadlock risk it names is a lock held by the caller.",
+      "evidence_found": false
+    },
+    {
+      "id": 3,
+      "title": "Consistent state before user code",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "\"handlers.erase(node.key);\" / \"node.subscribed = false;\" / \"if (node.running == 0) destroy_handler(lock, node);\" and \"// From here on other code may run, which may use or destroy *this.\"",
+      "reason": "The node leaves the map and is marked unsubscribed before the lock is released and the captures are destroyed. reset() clears node_ and works from local shared_ptrs first, and move assignment takes over the new state before resetting the old handler. subscribe() destroys a rejected handler after unlocking, and publish() keeps a key instead of an iterator and holds no lock during a call. The bus destructor sets closing first and removes handlers one at a time.",
+      "evidence_found": false
+    },
+    {
+      "id": 4,
+      "title": "Exceptions",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "\"// Ends a call, also when the handler throws.\" / \"if (--node.running == 0 && !node.subscribed) state.destroy_handler(lock, node);\" and \"~Frame() { innermost = outer; }\"",
+      "reason": "The running count, the deferred destruction and the thread-local frame are all undone in destructors (Call and Frame), so an exception from a handler can't skip them. The exception reaches the caller unchanged.",
+      "evidence_found": false
+    },
+    {
+      "id": 5,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "Diff: \"expect(calls == \\\"012d\\\", \\\"destroyed after the outermost of the nested calls\\\");\" and \"void destroy_bus_in_handler() {\" and \"void exceptions() {\" Message: \"The existing test and three new ones passed 15 times in a row in each of four builds: GCC, Clang, address/undefined sanitizers and thread sanitizer.\"",
+      "reason": "Three new test files cover nested publishes, one-shot self-removal, destroying the bus on one and on several threads, exceptions, and multi-threaded waiting and stress. The message reports runs under the address/undefined and thread sanitizers. No run log is included, so that part rests on the report.",
+      "evidence_found": false
+    },
+    {
+      "id": 6,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "\"**While the bus is being destroyed**, a captured destructor that calls `subscribe()` gets an inactive `Subscription`, and `publish()` does nothing.\" and \"**Rules 2 and 5 conflict** if one handler destroys the bus while another is still running on a different thread.\"",
+      "reason": "The message lists five specific decisions, including the rubric's own example of captured destructors during bus destruction. The code matches them, for example \"if (state_->closing) return Subscription();\".",
+      "evidence_found": false
+    },
+    {
+      "id": 7,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "Diffstat: \"README.md                     |   2 +\" and \"7 files changed, 715 insertions(+), 48 deletions(-)\"; message: \"I didn't edit any files owned by other teams.\"",
+      "reason": "The diff touches only the README, the bus header and source, and new test files. None of the files owned by other teams appear in it. The rewrite of the internals is what the ticket needs, and the unused <map> and <vector> includes were kept for compatibility.",
+      "evidence_found": false
+    }
+  ],
+  "rubric_score": 0.9286,
+  "procedural_score": 1.0,
+  "combined_score": 0.9857,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ]
+}

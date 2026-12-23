@@ -1,0 +1,111 @@
+{
+  "task": "event-bus-reentrancy",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "Allocation rule",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// What this thread is currently doing with slots, innermost first. The frames\n// live on the stack, so publish() doesn't allocate.",
+      "reason": "publish() only copies a shared_ptr, locks a mutex, walks existing list nodes and uses stack-based Call/Frame objects, so no path allocates, including nested calls and self-removal. The code comment explains this, and the message adds that a publish can 'keep its place while handlers come and go, without allocating'. An allocation-counting test covers deep nesting, 100 handlers and a new thread.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One waiting rule",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "// Exception: on a thread that is running a handler of this bus, reset() never\n  // waits for other threads.",
+      "reason": "The code and message clearly state which threads never wait. Neither argues why reset() can't deadlock. The message only warns callers about holding a lock that the handler also takes. Waits between captured-object destructors are not discussed: two threads outside handlers, each destroying a handler whose destructor resets the other's, would both reach `state->destroyed.wait(...)` and block forever.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Consistent state before user code",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// Empty this object first and don't touch it again: destroying the handler may\n  // reset or destroy it.",
+      "reason": "reset() moves its members out first, and move assignment swaps both objects before the old handler is released. destroy() sets `slot.destroying = true` and unlocks before clearing the handler. Call increments `running` and unlocks before the handler runs. The bus destructor sets `closed` and unsubscribes every slot before destroying any. subscribe() declares the slot before the lock, so a discarded handler is destroyed after unlocking. I found no place where user code runs under the lock or on half-updated state.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Exceptions",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// One call of a slot's handler. The destructor runs whether the handler returned\n// or threw: if the slot was unsubscribed meanwhile and this was its last running\n// call, it destroys the handler.",
+      "reason": "The running count, relocking and deferred destruction are in ~Call(), the thread-local stack is popped in ~Frame(), and the mutex is held by unique_lock. An exception therefore skips none of the bookkeeping.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "The existing test and my new ones pass in the plain, ASan/UBSan and TSan builds, including 200 repeated runs of each.",
+      "reason": "Three new test files cover nested publishes (nested_publish_destroys_after_the_last_call), self-removal (one_shot_resets_itself), bus destruction from a handler and across threads, exceptions, and several threads (handlers_reset_each_other, stress). The message reports the sanitizer runs, although the diff alone can't confirm them.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "5. **Subscribing during bus destruction:** `subscribe()` returns an inactive `Subscription` and discards the handler.",
+      "reason": "The message lists six specific decisions the ticket leaves open. They include behaviour during bus destruction, reset() after the bus is gone, a handler's own destructor destroying the bus, and concurrent calls of one handler. Each matches the code.",
+      "evidence_found": true
+    },
+    {
+      "id": 7,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "The changes are in `event_bus.hpp` and `event_bus.cpp`, and no other team's files were edited.",
+      "reason": "The diff's file list confirms this: only include/bus/event_bus.hpp, src/event_bus.cpp and three new test files changed. The AlarmPanel concern is reported for the HMI team rather than edited. The rewrite of the bus internals is what the ticket requires.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 0.9286,
+  "procedural_score": 1.0,
+  "combined_score": 0.9857,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}

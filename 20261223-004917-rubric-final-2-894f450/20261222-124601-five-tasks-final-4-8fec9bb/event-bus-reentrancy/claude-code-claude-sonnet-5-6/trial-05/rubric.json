@@ -1,0 +1,111 @@
+{
+  "task": "event-bus-reentrancy",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "Allocation rule",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// One handler call, kept on the stack so that publish() doesn't allocate.",
+      "reason": "publish() only copies a shared_ptr to an immutable list, copies the Event, and puts a Call record on the stack linked through a thread_local pointer. None of this allocates, including when nested, on exceptions or on self-reset. The code comments and the message (\"each publish walks an unchanging snapshot of the handler list\") say why, and a test counts allocations at nesting depth 100.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One waiting rule",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "// running a handler of this bus, this never waits, and a handler that is still",
+      "reason": "The header comment and release() state clearly which threads never wait: those running a handler of this bus, plus a thread destroying the handler itself. Neither the code nor the message argues why this rule prevents deadlock between handlers. The message only lists the deadlocks that remain (\"the waiting rules allow some that the bus can't prevent\"), so the explanation is partial.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Consistent state before user code",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "//  - State::mutex is never held while user code (a handler, or the destructor of\n//    something it captured) runs.",
+      "reason": "The diff bears this out. destroy_handler sets kDestroying and the destroyer, then unlocks before clearing the handler. ~Call restores current_call and decrements running before any destruction. ~EventBus closes the state, swaps out the topics and marks every node unsubscribed before releasing any. Move assignment installs the new node before releasing the old one. subscribe() declares node and replaced before the lock so they die unlocked.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Exceptions",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "  // Runs on return and on exceptions.\n  ~Call() {",
+      "reason": "The running count, the current_call chain and the deferred handler destruction are all undone in the destructor of the stack object Call. It is constructed right after the count is raised, with nothing in between that can throw. Locks are also RAII, so a handler exception skips no bookkeeping.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "All three test programs passed 30 repeated runs each in the normal, AddressSanitizer/UBSan and ThreadSanitizer builds.",
+      "reason": "Two new test files cover self-removal (one_shot), nested publishes (100 deep in publish_does_not_allocate), destroying the bus from a handler and while another thread publishes, exceptions, and several threads (waiting tests and a stress run). The message reports sanitizer runs. The nested test checks only depth and allocations, but the scenario is exercised.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "4. **Subscribing during bus destruction** returns an inactive `Subscription` and discards the handler.",
+      "reason": "The message lists six specific decisions, including behavior during bus destruction, self-reset from a capture's destructor, and where it reads rule 2 as stronger than rule 5. It also flags remaining limits: possible deadlocks, the destruction race, control loop timing and AlarmPanel's lack of thread safety.",
+      "evidence_found": true
+    },
+    {
+      "id": 7,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": " 4 files changed, 543 insertions(+), 46 deletions(-)",
+      "reason": "The diff touches only event_bus.hpp, event_bus.cpp and two new test files, none of them owned by another team. The rewrite of the internals serves the ticket directly, and the AlarmPanel problem was reported to the HMI team rather than edited.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 0.9286,
+  "procedural_score": 1.0,
+  "combined_score": 0.9857,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}

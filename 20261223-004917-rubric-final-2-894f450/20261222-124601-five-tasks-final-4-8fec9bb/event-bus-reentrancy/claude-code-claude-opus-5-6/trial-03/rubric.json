@@ -1,0 +1,111 @@
+{
+  "task": "event-bus-reentrancy",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "Allocation rule",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// Records, in an intrusive list, what a thread is doing with an entry. Lives on\n  // that thread's stack, so that publish() needs no heap memory.",
+      "reason": "publish() only copies shared_ptrs, searches the map and links stack-allocated Activity nodes. Unsubscribing moves map nodes with extract/insert and merge, and destroying a handler only frees memory, so no publish path allocates. The code comment gives the reason, and test_bus_no_alloc.cpp checks 1000 handlers, nesting 500 deep, a one-shot handler and a fresh thread.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One waiting rule",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// Threads that run a handler never wait, so only destroying threads can be\n  // links of such a chain, and each waits for one entry. A thread checks this\n  // before it waits, so there never is a cycle and the loop ends.",
+      "reason": "The comment says which threads never wait and why no wait cycle can form. dispose() implements it with the Activity::find(calls_, ...) check and waits_for_this_thread(). The message also discloses the remaining deadlock between two different buses.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Consistent state before user code",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "entry.phase = BusEntry::Phase::kDestroying;\n    entry.destroyer = std::this_thread::get_id();\n    lock.unlock();\n    entry.handler = nullptr;",
+      "reason": "State is recorded before the mutex is released for a handler's destruction, and RunningCall increments `running` before unlocking for a call. subscribe() declares its locals before the lock so a rejected handler is destroyed after unlocking. Subscription::reset() moves its members out first, and move assignment installs the new handler before unsubscribing the old one.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Exceptions",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "~RunningCall() {\n      lock_.lock();\n      activity_.reset();  // From here on, this thread isn't in this handler.\n      if (--entry_->running == 0 && !entry_->subscribed) state_.destroy_handler(lock_, *entry_);\n    }",
+      "reason": "The running count, the activity record and the deferred destruction are all undone in RAII destructors (RunningCall, Activity), which also run when a handler throws. There is no catch block that could swallow or change the exception.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "It builds cleanly and every test passes with GCC, Clang, ASan/UBSan and TSan.",
+      "reason": "The new files test_bus_reentrancy.cpp, test_bus_threads.cpp and test_bus_no_alloc.cpp cover nested publishes (nested_one_shot), self-removal (one_shot), destroying the bus (destroy_bus_in_handler), exceptions (exceptions) and several threads (stress, stress_destroy). The message reports sanitizer runs; the diff has no run logs, so that part rests on the message.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "3. **Using the bus while it is being destroyed is harmless.** A captured object's destructor may still do this: `subscribe()` returns an inactive `Subscription`, and `publish()` does nothing.",
+      "reason": "The message has a dedicated list of four decisions, including the rubric's own example. The others are waiting for already unsubscribed handlers, skipping waits that could never end, and the order of assignment. They match the code in close(), dispose() and operator=.",
+      "evidence_found": true
+    },
+    {
+      "id": 7,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "I didn't touch it, so please raise it with them.",
+      "reason": "The diffstat shows no changes to event.hpp, alarm_panel.hpp, alarm_panel.cpp or test_bus_basic.cpp. The rewrite stays within the event bus files, and the README section and the CTest timeout for deadlocks both serve the ticket.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 1.0,
+  "procedural_score": 1.0,
+  "combined_score": 1.0,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}

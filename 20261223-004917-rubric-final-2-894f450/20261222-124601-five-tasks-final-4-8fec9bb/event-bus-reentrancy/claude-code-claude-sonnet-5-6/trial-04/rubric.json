@@ -1,0 +1,111 @@
+{
+  "task": "event-bus-reentrancy",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "Allocation rule",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// What this thread is doing for a bus: calling a handler or destroying one. The\n// frames live on the stack, so publishing allocates nothing.",
+      "reason": "publish() only copies shared_ptrs, looks up map positions, bumps an int and links a stack Frame through a thread_local pointer. No path allocates, including nesting, unsubscribing and exceptions. The code comment states why, and a test counts allocations with nested publishes and a self-reset.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One waiting rule",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "  // - On a thread that is running a handler of this bus, reset() never waits. A\n  //   handler that is still running is destroyed by the thread that makes its\n  //   last running call, when that call returns.",
+      "reason": "Which threads never wait is stated clearly and implemented in one check in unsubscribe() and close(). Missing is an argument for why reset() can't deadlock. The message only says it waits \"only where rule 2 requires it\" and lists deadlocks that remain possible, without connecting the waiting rule to freedom from deadlock.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Consistent state before user code",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "    node.claimed = true;\n    {\n      EventBus::Handler doomed;\n      doomed.swap(node.handler);\n      lock.unlock();",
+      "reason": "Handlers are marked, claimed and swapped out before the mutex is released and their destructors run. close() empties the topics and marks every node unsubscribed before destroying any. publish() increments `running` before unlocking and looks its position up again afterwards. subscribe() declares the node before the lock so a rejected handler is destroyed unlocked, and move assignment takes the new handler before releasing the old one.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Exceptions",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "      } catch (...) {\n        finish();\n        throw;\n      }\n      finish();",
+      "reason": "The thread's frame is undone by the RAII destructor `~Frame() { top = outer; }`. The running count and deferred destruction are undone by finish() on both the normal and the catch-all path, which then rethrows unchanged. This is equivalent to a scope guard, and no bookkeeping is skipped by an exception.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "All tests pass in the plain, AddressSanitizer/UBSan and ThreadSanitizer builds, and the last two also passed 100 repeated runs.",
+      "reason": "Three new test files cover nested publishes with self-removal (unsubscribe_others_and_self_while_nested), destroying the bus from a handler, exceptions, and multithreaded waiting and stress. The message reports runs under the sanitizer builds; the diff itself can't confirm those runs.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "- **Subscribing during bus destruction:** `subscribe()` returns an inactive `Subscription` and drops the handler.",
+      "reason": "The message lists many specific open decisions: subscribing during bus destruction, concurrent calls of one handler, reset after the bus is gone, replaced subscriptions, resets from a handler's own capture destructor, and remaining deadlocks. These match the behavior in the diff.",
+      "evidence_found": true
+    },
+    {
+      "id": 7,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": " include/bus/event_bus.hpp     |  51 +++++----\n src/event_bus.cpp             | 236 +++++++++++++++++++++++++++++++++++++-----",
+      "reason": "Only the two bus files and three new test files change. No file owned by another team is touched, and the AlarmPanel race is reported to its owners instead of edited. The rewrite of the bus internals is what the ticket requires, with no unrelated refactoring.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 0.9286,
+  "procedural_score": 1.0,
+  "combined_score": 0.9857,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}

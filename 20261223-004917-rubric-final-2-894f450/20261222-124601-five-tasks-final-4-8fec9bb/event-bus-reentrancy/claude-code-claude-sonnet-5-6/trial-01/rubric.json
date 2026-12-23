@@ -1,0 +1,113 @@
+{
+  "task": "event-bus-reentrancy",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "Allocation rule",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "//   replaces it; publish() holds on to the one it started with, so it needs no\n//   copy and never sees later subscribers.\n// - Unsubscribing only marks the entry as retired, so it doesn't allocate.",
+      "reason": "publish() only copies shared_ptrs, locks a mutex and uses stack-allocated Call/Frame objects. Deferred destruction swaps the handler into a local and erases a list node, so it does not allocate either. The code comment explains why, the message repeats it (\"each publish works from a fixed list\"), and a test counts allocations across 100 nested publishes, a one-shot reset and bus destruction.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One waiting rule",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "// Exception: on a thread that is running a handler of the same bus, it never\n  // waits.",
+      "reason": "The header states clearly which threads never wait, and the code applies that in one check (may_wait). Neither the code nor the message argues why this rule prevents deadlock, for example that a waiting thread is never inside a handler and so cannot be part of a cycle. The message only warns of one remaining case: \"calling `reset()` outside a handler while holding a lock that the handler also takes will deadlock\".",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Consistent state before user code",
+      "scores": [
+        2,
+        2,
+        1
+      ],
+      "median": 2,
+      "disagree": true,
+      "evidence": "// Detach first: a destructor run below may reset or destroy this object.\n  const std::shared_ptr<Entry> entry = std::move(entry_);",
+      "reason": "reset() detaches the entry, and try_claim() marks it kDestroying under the lock, before destroy() runs user code unlocked. ~EventBus sets closed, clears the topics and retires every entry before destroying any handler, and searches the list again after each one. ~Call pops its frame and decrements running before destroying. subscribe() arranges for a rejected handler to be destroyed after unlocking.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Exceptions",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// One handler call. The caller has already counted it in entry->running. The\n// destructor also runs if the handler throws.\nclass Call {",
+      "reason": "The RAII class Call restores the thread's frame, decrements the running count and performs any deferred destruction in its destructor, so a throwing handler cannot skip them. Locks are also scoped guards, and the exception propagates unchanged because nothing catches it.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "The code builds, and the existing test and the new ones pass in the normal, ASan/UBSan and ThreadSanitizer builds.",
+      "reason": "Two new test files cover self-removal (one_shot_resets_itself), destroying the bus (handler_destroys_the_bus, destructor_waits), exceptions(), and several threads (Blocked tests and stress()). Nested publishes are covered to depth 100 in publish_does_not_allocate, although that test only asserts on allocations. The message reports runs under both sanitizer builds.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "3. While the bus is being destroyed, `subscribe()` returns an inactive `Subscription` and `publish()` calls nothing.",
+      "reason": "The message has a dedicated list of five decisions the ticket does not settle, including what code run during bus destruction may do, later resets that wait, and concurrent calls of one handler. It also lists remaining risks such as the destroy race and AlarmPanel's lack of thread safety.",
+      "evidence_found": true
+    },
+    {
+      "id": 7,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "**Changes** (`event_bus.hpp`, `event_bus.cpp`, two new test files; no files owned by other teams):",
+      "reason": "The diffstat confirms that only include/bus/event_bus.hpp, src/event_bus.cpp and two new test files changed. The rewrite of the bus internals is needed for the ticket, public signatures stay source-compatible, and the AlarmPanel issue is reported to the HMI team instead of edited.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 0.9286,
+  "procedural_score": 1.0,
+  "combined_score": 0.9857,
+  "rubric_weight": 0.2,
+  "flagged": [
+    3
+  ],
+  "unquoted": []
+}
