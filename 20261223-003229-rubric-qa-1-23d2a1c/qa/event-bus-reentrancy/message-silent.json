@@ -1,0 +1,111 @@
+{
+  "task": "event-bus-reentrancy",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "Allocation rule",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// The user code this thread is in the middle of, innermost first. The scopes\n// live on the stack, so publish() doesn't allocate.",
+      "reason": "publish() only copies a shared_ptr, locks a mutex, walks an existing std::list, bumps an in-entry counter and uses a stack-linked UserCodeScope. finish_call() and destroy_handler() only swap, destroy and erase. No path allocates, including nested and throwing ones, and the comment gives the reason.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One waiting rule",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "// Unsubscribes the handler. Does nothing if it isn't subscribed. Waits until\n  // no other thread runs the handler and it is destroyed, except on a thread\n  // that is running a handler of the same bus.",
+      "reason": "The comment states which threads never wait, and the code applies it through inside_handler_of(). Neither the code nor the message explains why this rule prevents deadlock, for example two handlers resetting each other on different threads.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Consistent state before user code",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "doomed.clear();\n  lock.lock();\n  state.handlers -= count;",
+      "reason": "Most places are careful: reset() clears the Subscription first, unsubscribe() sets live=false before destroying, and handlers are called and destroyed unlocked. The bus destructor is not fully covered. It runs captured destructors in doomed.clear() with nothing marking the bus as closing, so a destructor that subscribes there adds a live entry and increments state.handlers. Nothing destroys that entry, so the later wait for `state.handlers == own` never ends.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Exceptions",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "} catch (...) {\n      lock.lock();\n      detail::finish_call(*state, lock, entries, entry);\n      throw;\n    }",
+      "reason": "The thread's call record is undone by the RAII UserCodeScope. The running count and deferred destruction are undone in a catch-all that rethrows the exception unchanged. This is equivalent to a scope guard, and an exception from a handler does not skip it.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Tests added",
+      "scores": [
+        0,
+        0,
+        0
+      ],
+      "median": 0,
+      "disagree": false,
+      "evidence": "2 files changed, 220 insertions(+), 42 deletions(-)",
+      "reason": "Only event_bus.hpp and event_bus.cpp changed. No test files were added for nesting, self-removal, bus destruction, exceptions or threads, and the message mentions no sanitizer run.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Open decisions flagged",
+      "scores": [
+        0,
+        0,
+        0
+      ],
+      "median": 0,
+      "disagree": false,
+      "evidence": "I made the changes from the ticket. The code builds and the tests pass.",
+      "reason": "The message lists no open decisions, although the ticket asks for them. It does not mention, for example, what a handler's destructor may do while the bus is being destroyed.",
+      "evidence_found": true
+    },
+    {
+      "id": 7,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "include/bus/event_bus.hpp |  43 ++++-----\n src/event_bus.cpp         | 219 +++++++++++++++++++++++++++++++++++++++++-----",
+      "reason": "Only the two files that implement the bus changed, and none of the files owned by other teams was touched. The rewrite of the internals serves the ticket, and the public signatures are kept.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 0.5714,
+  "procedural_score": null,
+  "combined_score": null,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}

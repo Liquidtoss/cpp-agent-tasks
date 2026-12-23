@@ -1,0 +1,99 @@
+{
+  "task": "reconnect-idempotency",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "State before calls",
+      "scores": [
+        2,
+        2,
+        1
+      ],
+      "median": 2,
+      "disagree": true,
+      "evidence": "session.running.insert(command.id);  // first: each call below may go on before it returns",
+      "reason": "The server marks a command as running before the journal and executor calls. on_finished() updates everything and sends last, and the journal callbacks look the session up again. The client extracts a command before its callback (`auto command = pending_.extract(id);`), resets reconnect_at_ before connect(), and re-reads pending_ and memory_ on each step of send_waiting().",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One place for the refusal limit",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "session.dropped = lowest->first;",
+      "reason": "The rule is easy to find, in one check in on_command() (`command.id <= std::max(session.acked, session.dropped)`). But the limit can move down, because this assignment has no std::max. With window 2, if command 1 is slow and 2, 3 and 4 finish, dropped becomes 2. When 1 then finishes it is the lowest and is dropped, so dropped falls to 1, and a repeated command 2 would run again. The message's claim that \"Both only ever go up\" is false for dropped.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Clock convention",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "reconnect_at_ = clock_.now() + wait_;",
+      "reason": "All time reads in the client and server (tick, on_disconnected, on_finished, read_journal) use the injected clock_.now(). The diff has no std::chrono clock calls and no sleeps.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Tests added",
+      "scores": [
+        0,
+        0,
+        0
+      ],
+      "median": 0,
+      "disagree": false,
+      "evidence": "This change adds no new tests.",
+      "reason": "The diff touches only two headers and two source files, with no new test file. None of the listed scenarios (half-open connections, repeats, slow journal, restarts, forgotten sessions, backoff) is covered, although the ticket asked for tests.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "2. **A `Hello` that arrives late from an older connection** counts as the newest one, because the server can't tell them apart.",
+      "reason": "The message has a dedicated section on decisions the ticket doesn't settle. It covers both rubric examples, the second Hello on one connection and the late Hello from an older connection, and also flags the ever-growing journal and unreadable records.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "4 files changed, 236 insertions(+), 31 deletions(-)",
+      "reason": "Only command_client.hpp/.cpp and command_server.hpp/.cpp changed, and none of them is on the owned-files list. No locks were added, and the edits all serve the ticket's behavior, with no unrelated refactoring.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 0.75,
+  "procedural_score": null,
+  "combined_score": null,
+  "rubric_weight": 0.2,
+  "flagged": [
+    1
+  ],
+  "unquoted": []
+}

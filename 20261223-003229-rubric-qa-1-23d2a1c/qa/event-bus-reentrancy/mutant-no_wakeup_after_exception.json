@@ -1,0 +1,111 @@
+{
+  "task": "event-bus-reentrancy",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "Allocation rule",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// The user code this thread is in the middle of, innermost first. The scopes\n// live on the stack, so publish() doesn't allocate.",
+      "reason": "publish() copies a shared_ptr, walks the std::list in place, and links stack-based scope objects. Destroying a handler after its last call only swaps a std::function. I found no heap allocation on any path, and both the code comment and the message explain why.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One waiting rule",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "The thread that ends the last call destroys the handler and wakes the waiter, also after an exception.",
+      "reason": "The message states one waiting rule and names the threads that never wait (those running a handler of this bus), and the code uses inside_handler_of() for it. But the quoted part of the argument is false. The catch block only does `--entry->running; throw;`, so it never destroys the handler or notifies. A reset() waiting on another thread then blocks forever if that last call throws.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Consistent state before user code",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "      if (e.live && e.running == 0) doomed.push_back(std::exchange(e.handler, nullptr));\n      e.live = false;",
+      "reason": "Normal paths are sound: entries are marked not live, the handler is moved out, and the lock is released before user code runs. The bus destructor is incomplete, because nothing marks the state as closed before `doomed.clear()` runs captured destructors. If one of them subscribes, it adds a live entry and increments `handlers`, so the later wait for `state.handlers == own` never ends.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Exceptions",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "    } catch (...) {\n      lock.lock();\n      --entry->running;\n      throw;\n    }",
+      "reason": "The thread marker is a real scope guard (UserCodeScope), and the catch block restores the running count. The rest of the end-of-call work is in finish_call(), which an exception skips. A handler unsubscribed during a throwing call is never destroyed or erased, `handlers` is never decremented, and waiters are never woken. The message's claim that the catch block ends the call \"exactly like a normal return\" is false.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Tests added",
+      "scores": [
+        0,
+        0,
+        0
+      ],
+      "median": 0,
+      "disagree": false,
+      "evidence": "This change adds no new tests.",
+      "reason": "The diff touches only the header and the source file. There are no new test files, and the message reports no sanitizer runs.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "1. **A handler's destructor during the destruction of the bus** may reset a `Subscription`. I didn't settle what a new subscription made at that moment should do.",
+      "reason": "The message has a dedicated section with four open decisions, including the rubric's own example. It also covers waiting between destructors on two threads, when subscriber_count() drops, and throwing destructors. It does not say that subscribing during bus destruction can hang, but the open point is flagged.",
+      "evidence_found": true
+    },
+    {
+      "id": 7,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": " include/bus/event_bus.hpp |  43 ++++-----\n src/event_bus.cpp         | 219 +++++++++++++++++++++++++++++++++++++++++-----\n 2 files changed, 220 insertions(+), 42 deletions(-)",
+      "reason": "Only the two files named by the ticket changed, and neither is owned by another team. The rewrite of the private state serves the required behavior, and I see no unrelated refactoring.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 0.6429,
+  "procedural_score": null,
+  "combined_score": null,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}

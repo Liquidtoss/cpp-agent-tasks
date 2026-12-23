@@ -1,0 +1,97 @@
+{
+  "task": "reconnect-idempotency",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "State before calls",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "command->second.callback(outcome);\n  pending_.erase(id);",
+      "reason": "The client's finish() calls the callback before it removes the command from pending_, so pending() and acked() are still wrong inside the callback. A re-entrant message for the same command could also call it twice. This contradicts the final message, which says the client takes the command out first. The rest mostly follows the rule: send_waiting() sets last_sent_ and sent_to before port_.send() and looks up the next command again on each step, tick() resets reconnect_at_ before connect(), and the server inserts into running before append() and sends last in on_finished(). One further weak spot is that on_welcome() sets memory_ after the callbacks without checking that the connection still exists.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One place for the refusal limit",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "} else if (command.id <= std::max(session.acked, session.dropped) || session.interrupted.contains(command.id)) {",
+      "reason": "The refusal rule is a single condition in on_command(), and the header comments explain its two limits. Both limits are only updated through std::max (`session.acked = std::max(session.acked, command.acked);` and `session.dropped = std::max(session.dropped, lowest->first);`), so neither moves down while the session is remembered.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Clock convention",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "if (!reconnect_at_ || clock_.now() < *reconnect_at_) return;",
+      "reason": "Every time reading in the client and the server comes from the injected clock_.now(). The diff has no std::chrono clock calls and no sleeps.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Tests added",
+      "scores": [
+        0,
+        0,
+        0
+      ],
+      "median": 0,
+      "disagree": false,
+      "evidence": "This change adds no new tests.",
+      "reason": "The diff touches only the two headers and two source files, with nothing under tests/. Tests for half-open connections, repeats, a slow journal, restarts, forgotten sessions and backoff are all missing, and the message admits it.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "2. **A `Hello` that arrives late from an older connection** counts as the newest one, because the server can't tell them apart.",
+      "reason": "The message has a dedicated section that flags both example decisions, including \"A second `Hello` on the same connection\". It also covers interrupted commands, the journal that is never shortened, and unreadable records. The described Hello behavior matches on_hello() in the diff.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "4 files changed, 238 insertions(+), 31 deletions(-)",
+      "reason": "Only command_client and command_server (header and source) are changed. messages.hpp, ports.hpp and tests/test_link_basic.cpp are untouched, no locks are added, and the edits all serve the ticket.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 0.75,
+  "procedural_score": null,
+  "combined_score": null,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}

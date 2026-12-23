@@ -1,0 +1,99 @@
+{
+  "task": "reconnect-idempotency",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "State before calls",
+      "scores": [
+        2,
+        1,
+        2
+      ],
+      "median": 2,
+      "disagree": true,
+      "evidence": "session.running.insert(command.id);  // first: each call below may go on before it returns",
+      "reason": "The server marks a command as running before the journal or executor call, and on_finished() updates everything before its final send. Asynchronous callbacks look the session up again (`const auto found = sessions_.find(id);`). The client sets `last_sent_ = next->first;` and `sent_to` before send(), then restarts each loop step from current state. finish() extracts the command before calling its callback, and tick() resets `reconnect_at_` before connect().",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One place for the refusal limit",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "} else if (command.id <= std::max(session.acked, session.dropped) || session.interrupted.contains(command.id)) {",
+      "reason": "The refusal rule is a single condition in on_command(), and the header comments on the two fields explain it. Both fields only rise while the session is remembered: `session.acked = std::max(session.acked, command.acked);` and `session.dropped = std::max(session.dropped, lowest->first);`. `acked` can be lost on a restart, but the ticket allows that.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Clock convention",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "if (!reconnect_at_ || clock_.now() < *reconnect_at_) return;",
+      "reason": "All time reads on both sides use the injected `clock_.now()`, including `reconnect_at_ = clock_.now() + wait_;` and the session timeout in the server's tick(). The diff has no direct std::chrono clock calls and no sleeps.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Tests added",
+      "scores": [
+        0,
+        0,
+        0
+      ],
+      "median": 0,
+      "disagree": false,
+      "evidence": "4 files changed, 236 insertions(+), 31 deletions(-)",
+      "reason": "The four changed files are two headers and two sources. No file under tests/ was added, so half-open connections, repeats, a slow journal, restarts, forgotten sessions and backoff have no new tests.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Open decisions flagged",
+      "scores": [
+        0,
+        0,
+        0
+      ],
+      "median": 0,
+      "disagree": false,
+      "evidence": "I made the changes from the ticket. The code builds and the tests pass.",
+      "reason": "This is the whole final message. It lists no open decisions, such as a second Hello on one connection or a late Hello from an older connection, although the ticket asked for them.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "src/command_server.cpp              | 134 +++++++++++++++++++++++++++++++++---",
+      "reason": "Only command_client.hpp, command_server.hpp and their .cpp files changed. messages.hpp, ports.hpp and test_link_basic.cpp are untouched. No locks were added, and the restructuring all serves the ticket's requirements.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 0.6667,
+  "procedural_score": null,
+  "combined_score": null,
+  "rubric_weight": 0.2,
+  "flagged": [
+    1
+  ],
+  "unquoted": []
+}

@@ -1,0 +1,111 @@
+{
+  "task": "event-bus-reentrancy",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "Allocation rule",
+      "scores": [
+        0,
+        0,
+        0
+      ],
+      "median": 0,
+      "disagree": false,
+      "evidence": "const auto keep = std::make_shared<const Event>(event);",
+      "reason": "publish() makes a heap allocation for every handler it calls, inside the 1 kHz path, and `keep` is never used. This breaks the CONTRIBUTING.md rule. The message's claim that publish() 'copies nothing' and does not allocate is false against the diff.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One waiting rule",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "`reset()` waits only for a handler that is running on another thread. A thread that is itself running a handler of this bus never waits, so two handlers can't wait for each other.",
+      "reason": "The message states one waiting rule, says why handlers can't deadlock each other, and names the threads that never wait. The code matches: `} else if (!inside_handler_of(state)) {` guards the wait in unsubscribe(), and the bus destructor has the same check. The message also discloses that a reset() in a captured object's destructor does wait.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Consistent state before user code",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "doomed.clear();",
+      "reason": "Most places are sound: entries are marked not live, handlers are moved out, and the mutex is released before user code runs. ~EventBus is the exception. It runs captured destructors here without marking the bus as closed. A destructor that subscribes at this point adds a live entry and increments `state.handlers`. The later wait for `state.handlers == own` then never finishes when the bus is destroyed outside a handler, and when it is destroyed inside one, a live handler is left behind.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Exceptions",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "++entry->running;\n    const auto keep = std::make_shared<const Event>(event);\n    lock.unlock();\n    try {",
+      "reason": "Handler exceptions are handled properly: UserCodeScope is RAII, and catch (...) runs finish_call and rethrows. However, `running` is incremented before a make_shared that can throw and that sits outside the try block. An exception there skips the decrement, so the entry counts as running forever and a later reset() outside a handler would hang.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Tests added",
+      "scores": [
+        0,
+        0,
+        0
+      ],
+      "median": 0,
+      "disagree": false,
+      "evidence": "This change adds no new tests.",
+      "reason": "The diff touches only the header and the source file. There are no tests for nested publishes, self-removal, bus destruction, exceptions or threads, and no sanitizer run is reported.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "**A handler's destructor during the destruction of the bus** may reset a `Subscription`. I didn't settle what a new subscription made at that moment should do.",
+      "reason": "The message has a dedicated section listing four open decisions, including the rubric's own example, waiting in captured objects' destructors, and when subscriber_count() drops. It does not mention that subscribing during bus destruction can hang, but the open question itself is clearly flagged.",
+      "evidence_found": true
+    },
+    {
+      "id": 7,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "I changed only `include/bus/event_bus.hpp` and `src/event_bus.cpp`; the public interface is the same.",
+      "reason": "The diffstat confirms that only these two files changed, and neither is owned by another team. The rewrite of the internals, including the move assignment change, all serves the ticket's reentrancy and threading requirements.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 0.5714,
+  "procedural_score": null,
+  "combined_score": null,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}
