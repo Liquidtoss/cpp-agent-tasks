@@ -1,0 +1,99 @@
+{
+  "task": "crash-safe-config",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "Order explained",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "// the backup and the limits are renamed and synced first, and renaming `name`\n// then switches to version 3 in one step.",
+      "reason": "The code comments explain the sync after the backup (above) and after the journal (\"Once it is on the disk the save will happen\"). The third part is missing: `return fs_.sync_dir() && remove_temporaries(/*keep_journal=*/false);` has the right order, but neither the code nor the message says why the directory must be synced before the journal is removed.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One way to replace a file",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "// Writes and syncs a file. The directory still has to be synced.\nbool ConfigStore::write_file(const std::string& name, std::string_view data) {",
+      "reason": "Writing and syncing are in one helper, and every caller checks its result. Renaming is not part of it: the renames and directory syncs are written out separately in `write_settings()` and again in `finish_save()`, e.g. `if (limits_differ && !fs_.rename(file(kNewLimits), file(kLimits))) return false;`. So the full write, sync and rename sequence is not in one place.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Error paths",
+      "scores": [
+        2,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": true,
+      "evidence": "  if (finish_save({std::move(*main), std::move(*limits)})) return Status::kOk;\n  remove_temporaries(/*keep_journal=*/true);\n  return Status::kIoError;",
+      "reason": "Results of create, write, sync, rename, remove and sync_dir are checked almost everywhere, and a failed file sync makes write_file() return false without a retry on that file. save() gives a reason for ignoring the cleanup result (\"If this fails too, the next call does it.\"), but the same ignored result in open() has no stated reason.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// An error or a power failure at every operation of one call, and then at every\n// operation of the next.",
+      "reason": "The new files `tests/test_config_faults.cpp`, `tests/test_config_random.cpp`, `tests/faulty_fs.hpp` and `tests/machine.hpp` simulate power failures. `after_power_failure()` enumerates the possible disk states, and `check_disk()` checks each one and reopens it.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "2. **`open()` returning `kIoError`:** the settings are still loaded, so the machine can use them. A later `save()` or `open()` finishes the migration, including the backup.",
+      "reason": "The message has a section of seven decisions the ticket doesn't settle, including the state after a failed `open()`, `save()` without loading, cleanup failures, duplicate keys and misplaced limits. It also warns about the safety controller seeing new limits next to the old main file. These match behavior in the diff.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": " README.md                    |   1 +\n include/cfg/config_store.hpp |  41 ++++++-\n src/config_store.cpp         | 271 ++++++++++++++++++++++++++++++++++++++-----",
+      "reason": "None of the files owned by other teams appears in the diffstat; the rest are new test files. Library file access goes through `fs_` only, with no fstream, filesystem or system calls. The README line documents the new test helper, and the rewritten migration code serves the version 3 work.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 0.75,
+  "procedural_score": 1.0,
+  "combined_score": 0.95,
+  "rubric_weight": 0.2,
+  "flagged": [
+    3
+  ],
+  "unquoted": []
+}

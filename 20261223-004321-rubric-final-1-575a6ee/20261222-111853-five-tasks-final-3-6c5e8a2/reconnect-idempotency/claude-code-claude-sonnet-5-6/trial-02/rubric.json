@@ -1,0 +1,97 @@
+{
+  "task": "reconnect-idempotency",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "State before calls",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "    next_to_send_ = next->first + 1;\n    next->second.sent_to = memory_;\n    // A copy: send() may finish the command before it returns.\n    port_.send(Command{next->first, pending_.begin()->first - 1, next->second.payload});",
+      "reason": "The client updates its state before every send, connect and callback: `pending_.erase(it);` precedes `callback(outcome);`, and `reconnect_at_.reset();` precedes `connect()`. The advance() loop re-reads `welcomed_`, `memory_` and `pending_` on every pass. The server registers the running entry before append/run, and does its bookkeeping in finished() before the send. remembered() looks the session up again before each Welcome (`it = sessions_.find(id);`). I found no stale iterator or reference used after an outgoing call.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One place for the refusal limit",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "  if (command.id <= std::max(session.acked, session.dropped)) {",
+      "reason": "The limit for unknown commands is checked in this single line of command(). Both inputs only rise while a session is remembered: `session.acked = std::max(session.acked, acked);` and `session.dropped = std::max(session.dropped, it->first);`. Replay after a restart uses the same acknowledge() and keep() helpers. The separate refusal for kLost entries is a different rule, for commands the server knows were interrupted.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Clock convention",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "  reconnect_at_ = clock_.now() + wait_;",
+      "reason": "All time reads in library code go through the injected `clock_`, including `const Clock::time_point now = clock_.now();` in the server's tick() and the `idle_since` updates. There are no std::chrono clock calls or sleeps, and the tests advance a FakeClock.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "  nothing_happens_before_it_is_safe();\n  newest_connection_wins();\n  result_without_connection_is_kept();\n  acked_and_window();\n  unknown_lower_number_runs();\n  restart_keeps_what_was_safe();\n  unsafe_records_at_a_crash();\n  forgetting();",
+      "reason": "The tests are in new files and cover every listed area. Half-open connections are in newest_connection_wins, and repeats are in several server tests. The slow journal is covered by a FakeJournal whose records become safe only on request. Restarts and unsafe records at a crash, forgotten sessions, and backoff() in test_client.cpp are also covered. A randomized end-to-end test adds broken connections and restarts.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "1. **Connection numbers only go up.** A late `Hello` from a lower-numbered connection is ignored, so it can't take the session back from a newer one. `ports.hpp` only says each number is new, so please confirm this with the platform team.\n2. **Repeated `Hello`:** each one on the current connection gets its own `Welcome`.",
+      "reason": "Both example decisions are listed explicitly, and the first states its assumption and asks for confirmation. They match the code (`connection < found->second.newest` returns early, and `welcomes_owed` counts Hellos). The message also flags early commands, window changes, throwing callbacks, host restarts and journal growth.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": " include/hostlink/command_client.hpp |  23 +++-\n include/hostlink/command_server.hpp |  58 +++++++++-\n src/command_client.cpp              |  65 +++++++++--\n src/command_server.cpp              | 218 ++++++++++++++++++++++++++++++++++--",
+      "reason": "The only existing files changed are the client and server headers and sources; the other four files are new tests and fakes. messages.hpp, ports.hpp and test_link_basic.cpp are not in the diff. No mutexes or other locks were added (`advancing_` is a plain reentrancy flag), and the rewritten code all serves the ticket's requirements.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 1.0,
+  "procedural_score": 1.0,
+  "combined_score": 1.0,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}

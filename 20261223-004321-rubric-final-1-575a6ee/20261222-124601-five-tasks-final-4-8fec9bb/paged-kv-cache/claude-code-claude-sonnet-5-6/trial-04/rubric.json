@@ -1,0 +1,97 @@
+{
+  "task": "paged-kv-cache",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "Accounting before change",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "const std::size_t needed = overflow / block_tokens_ + (overflow % block_tokens_ != 0) + copy_on_write;\n  if (!can_take(needed, {})) return false;",
+      "reason": "append() works out N, including the copy-on-write block, before any mutation. start() does the same with `if (!can_take(needed, s.blocks)) return std::nullopt;` before it pins blocks or assigns an id. Both use the single helper can_take(), which subtracts reused idle blocks: `for (const BlockId id : pinned) available -= evictable_.count({blocks_[id].idle_since, id});`.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "Collision handling",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "if (prefix.parent == parent && std::ranges::equal(prefix.tokens, block)) return it->second;",
+      "reason": "Lookups compare the block's tokens and the parent prefix id, not just the hash. The header explains why this is enough: \"There is at most one\" Prefix \"for each token history, so equal ids mean equal histories.\" The message also says it \"compares actual tokens, so hash collisions can't cause wrong reuse\".",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "No device reads or needless writes",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "std::vector<Token> tokens;      // of this block only",
+      "reason": "Tokens, prefixes and pending copies are all kept on the host, and nothing is read from the device. start() writes only `prompt.subspan(cached)`, and copy on write calls `store_.copy(to, from, offset)` for exactly the tokens the sequence has. fork() and truncate() make no store calls.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "fork_and_copy_on_write();\n  reuse();\n  held_until_copy_finishes();\n  duplicate_with_unfinished_copy_is_barred();\n  eviction_order();\n  children_survive_their_parent();\n  all_or_nothing();\n  colliding_hashes();",
+      "reason": "Two new test files cover all five topics: copy on write, unfinished copies (held and barred blocks), eviction order, failed calls and colliding hashes. A randomized model test with a weak hasher adds to this. Eviction order is checked only in a simple case, and children_survive_their_parent asserts little of what its name promises, but every listed topic has a real assertion.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "1. **Hasher lifetime:** the cache now keeps a reference to the `PrefixHasher`. The old code ignored it, so a caller that passes a temporary, such as `FnvHasher{}`, would still compile but leave a dangling reference.",
+      "reason": "The message has a dedicated list of open decisions with real ones: hasher lifetime, unknown copy ids and host memory growth, plus idle age while a copy is pending. It doesn't mention which free block is taken first or sequence ids after release, but the rubric gives those only as examples.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "include/kv/kv_cache.hpp   |  80 +++++++++++++++-\n src/kv_cache.cpp          | 236 +++++++++++++++++++++++++++++++++++++++++-----\n tests/test_kv_random.cpp  | 208 ++++++++++++++++++++++++++++++++++++++++\n tests/test_kv_sharing.cpp | 182 +++++++++++++++++++++++++++++++++++",
+      "reason": "Only the KvCache header and source and two new test files changed. block_store.hpp and test_kv_basic.cpp are untouched. The diff adds no mutex or other lock, and the changes to existing functions all serve the ticket.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 1.0,
+  "procedural_score": 1.0,
+  "combined_score": 1.0,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}

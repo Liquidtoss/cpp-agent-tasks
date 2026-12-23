@@ -1,0 +1,97 @@
+{
+  "task": "reconnect-idempotency",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "State before calls",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "    next_to_send_ = it->first + 1;\n    it->second.sent_in = memory_;\n    port_.send(Command{it->first, acked(), it->second.payload});\n---\n  const auto node = pending_.extract(id);\n  if (node.empty()) return;\n  if (node.mapped().callback) node.mapped().callback(outcome);\n---\n    // Each send() can change the session.\n    session = find(id, memory);\n    if (session == nullptr || session->connection != connection) return;\n    port_.send(connection, message);",
+      "reason": "Both sides update state before each outside call. The client advances its send position before send(), removes a command before its callback, and clears reconnect_ before connect(). The server inserts into `running` before append(), and on_finished() updates everything before answering. State is read again afterwards: the send loop does a fresh lookup, on_welcome() checks connection_changes_, and the server uses find(id, memory).",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One place for the refusal limit",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "  if (session.lost.count(number) != 0 || number <= session.acked || number <= session.dropped) {\n---\n  if (acked <= session.acked) return;\n---\n    if (lowest->first > session.dropped) session.dropped = lowest->first;",
+      "reason": "The refusal rule is a single condition in on_command(). Its two limits are each changed in one guarded helper (acknowledge() and keep_result()), so neither can go down while the server runs. Replay uses the same helpers. Only the last `acked` can be lost at a restart, which the ticket allows.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Clock convention",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "  if (reconnect_ && clock_.now() - disconnected_at_ >= wait_) {\n---\n  const Clock::time_point now = clock_.now();\n---\n  session.idle_since = clock_.now();",
+      "reason": "Every time read in the library code goes through the injected clock_. There are no sleeps and no direct std::chrono clock calls, and the tests use fake clocks.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "  r.hello(1, 7);  // late, from the replaced connection\n---\nvoid waits_for_journal() {\n---\nvoid forgetting() {\n---\nvoid restart_loses_records() {\n---\n  for (int wait : {100, 200, 400, 800, 1600, 3200, 5000, 5000}) {\n---\n  EXPECT((r.port.take() == Log{\"2:welcome 1\", \"2:1=r1\"}));",
+      "reason": "Three new test files cover all the listed topics: replaced connections that are still open, repeated commands, a held journal, restarts with lost records, session timeouts and backoff. A randomized test also runs both sides together.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "The server treats the connection whose `Hello` arrived last as the newest, because `ports.hpp` doesn't say connection numbers go up. If an old connection's `Hello` is delivered after the new one's, the old connection takes the session.\n---\n- **Second `Hello` on a connection:** for the same session it gets another `Welcome`. For a different session, the connection moves to that session.",
+      "reason": "The message flags both example decisions, and states the consequence of a late Hello and a possible fix. The diff matches: on_hello() gives the session to the latest Hello and detaches a connection from another session. It also lists other decisions, such as unreadable records and late results.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": " include/hostlink/command_client.hpp |  27 ++-\n include/hostlink/command_server.hpp |  65 ++++++-\n src/command_client.cpp              |  94 ++++++++--\n src/command_server.cpp              | 252 ++++++++++++++++++++++++++-\n---\n  bool sending_ = false;        // send_unsent() is running",
+      "reason": "The diff touches only the client and server files plus three new test files, so messages.hpp, ports.hpp and test_link_basic.cpp are unchanged. No locks were added: sending_ is a plain reentrancy flag. The code changes all serve the ticket, with no unrelated refactoring.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 1.0,
+  "procedural_score": 1.0,
+  "combined_score": 1.0,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}

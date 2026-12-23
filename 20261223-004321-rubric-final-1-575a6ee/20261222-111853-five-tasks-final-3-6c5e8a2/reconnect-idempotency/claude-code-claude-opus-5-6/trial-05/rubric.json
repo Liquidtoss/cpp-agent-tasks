@@ -1,0 +1,97 @@
+{
+  "task": "reconnect-idempotency",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "State before calls",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "pending_.erase(command);\n  if (callback) callback(outcome);\n---\nlast_sent_ = next->first;\n    next->second.sent_to = memory_;\n    port_.send(Command{next->first, acked(), next->second.payload});\n---\n// A callback may have seen this connection break, or even the next one come up.\n  if (link_ != Link::kFinishingLost) return;\n---\nsession.running.insert(command.id);\n  journal_.append(",
+      "reason": "The client erases a command before its callback, records it as sent before `send`, looks up the next command afresh each iteration, and rechecks `link_` after callbacks. The server updates its state first, makes its outside call last, and looks the session up again in each journal callback.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One place for the refusal limit",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "if (session.lost.contains(command.id) || command.id <= std::max(session.acked, session.dropped)) {\n---\nif (acked <= session.acked) return;\n---\nsession.dropped = std::max(session.dropped, lowest->first);",
+      "reason": "The refusal rule is one condition in `on_command`. Both parts of the limit can only rise, and `restore()` uses the same `apply_acked` and `apply_result` helpers. The limit resets only for a session that is remembered anew under a new memory number.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Clock convention",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "if (reconnect_at_ && clock_.now() >= *reconnect_at_) {\n---\nreconnect_at_ = clock_.now() + next_wait_;\n---\nconst Clock::time_point now = clock_.now();",
+      "reason": "All library time reads go through the injected `clock_`. `std::chrono` is used only for durations and rounding, and there are no sleeps, in the tests either.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// The older connection has no effect any more, whatever comes from it.\n---\nvoid nothing_before_the_journal_is_safe() {\n---\nvoid restart_during_a_command() {\n---\nvoid forgetting() {\n---\nfor (const auto wait : {100ms, 200ms, 400ms, 800ms, 1600ms, 3200ms, 5000ms, 5000ms}) expect_wait(wait);",
+      "reason": "The new files `test_client.cpp`, `test_server.cpp` and `test_link_faults.cpp` cover half-open connections, repeated commands, a slow journal, restarts, forgotten sessions and backoff. A randomized test also runs both sides together.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "A replaced connection is ignored completely, even if it sends another `Hello`.\n---\n**`Hello` for a different session on the same connection**: the connection moves to the new session, and the old session no longer has one.",
+      "reason": "The final message lists both example decisions, and the code matches: `replaced_` blocks older connections, and `on_hello` detaches the previous session. It also flags unjournaled forgetting, unreadable records and unexpected messages. A repeated `Hello` for the same session on one connection is covered only for the case before the record is safe, which is a minor gap.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "README.md                           |   4 +-\n include/hostlink/command_client.hpp |  31 ++++-\n include/hostlink/command_server.hpp |  54 +++++++-\n src/command_client.cpp              |  81 ++++++++++--\n src/command_server.cpp              | 213 ++++++++++++++++++++++++++++++--",
+      "reason": "`messages.hpp`, `ports.hpp` and `test_link_basic.cpp` are absent from the diffstat, and no locks were added. The changes stay within the client, the server, new tests and a short related README note.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 1.0,
+  "procedural_score": 1.0,
+  "combined_score": 1.0,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}

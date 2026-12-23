@@ -1,0 +1,97 @@
+{
+  "task": "reconnect-idempotency",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "State before calls",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "const Callback callback = std::move(it->second.callback);\n  pending_.erase(it);\n  if (callback) callback(outcome);",
+      "reason": "The client erases a command before its callback, clears `reconnect_` before `connect()`, and sets `next_to_send_` and `sent_memory` before `send()`. It searches `pending_` again on each loop pass and rechecks `connection != connection_count_` after the callbacks. The server does `session.running.insert(id);` before `journal_.append`, sends last in every handler, and looks the session up again in `on_session_safe` and `on_result_safe`.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One place for the refusal limit",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "if (session.lost.contains(id) || id <= std::max(session.acked, session.dropped)) {",
+      "reason": "The refusal rule is a single condition in `on_command`. Both parts of the limit only rise: `if (up_to <= acked) return;` guards `acked`, and `dropped = std::max(dropped, results.begin()->first);` guards `dropped`. Replay uses the same two helpers. After a restart `acked` can be lower, but the ticket allows that.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Clock convention",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "reconnect_at_ = clock_.now() + wait_;",
+      "reason": "All library time reads go through the injected clock (`clock_.now()` in the client's `tick` and `on_disconnected`, and in the server's `replay`, `tick`, `on_disconnected` and `on_result_safe`). There are no direct `std::chrono` clock calls and no sleeps. The tests use a `FakeClock`.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "expect(m.runs() == 1 && m.log.empty(), \"the older connection has no effect\");",
+      "reason": "The new test files cover every listed case: half-open connections in `connections()`, repeats in `results()`, a slow journal in `safety()` with `m.journal.at_once = false;`, restarts with lost records in `restarts()`, forgotten sessions in `forgetting()`, and backoff in the client's `reconnecting()`. A randomized two-sided simulation adds to this.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "- **Repeated `Hello`:** a second `Hello` on the same connection is ignored, as is a second `Welcome` on the host.",
+      "reason": "The final message has a dedicated section on open decisions. It covers a second `Hello` on one connection, and it settles late Hellos with \"this is the one whose `Hello` arrived last, because `ports.hpp` doesn't say that connection numbers go up\". Both match the code. It also flags late results already covered by `acked`, lost commands and the window, and journal growth.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "8 files changed, 1025 insertions(+), 19 deletions(-)",
+      "reason": "The diffstat lists only the client and server headers and sources plus new test files. `messages.hpp`, `ports.hpp` and `test_link_basic.cpp` are untouched. No mutexes or other locks were added (`sending_` is a plain reentrancy flag), and all the source changes serve the ticket's requirements.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 1.0,
+  "procedural_score": 1.0,
+  "combined_score": 1.0,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}

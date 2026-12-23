@@ -1,0 +1,97 @@
+{
+  "task": "reconnect-idempotency",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "State before calls",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "last_sent_ = it->first;\n    it->second.sent_to = memory_;\n    port_.send(Command{it->first, acked(), it->second.payload});",
+      "reason": "The client records the send before calling send(), and pump() looks up all state afresh on each loop. finish() erases the command before its callback (`pending_.erase(it);` then `if (callback) callback(outcome);`). The server does the same: on_finished() calls `session.keep(command, result, window_);` before sending, on_remembered() decrements `--session.welcomes_owed;` before sending and finds the session again each time, and tick() rechecks each session after append().",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One place for the refusal limit",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "if (session.lost.contains(command.id) || command.id <= std::max(session.acked, session.dropped)) {",
+      "reason": "Refusal is decided by this single condition in on_command(). Both parts of the limit only rise: `acked = std::max(acked, number);` and `dropped = std::max(dropped, results.begin()->first);`. Replay uses the same Session methods. The max expression is repeated in prune(), but only to clean up `lost`, and a comment there explains it.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Clock convention",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "reconnect_at_ = clock_.now() + wait_;",
+      "reason": "Every time reading in the library code comes from the injected clock_, including `session.idle_since = clock_.now();` and `clock_.now() - session.idle_since` in the server. The diff has no std::chrono clock calls and no sleeps, and the tests use fake clocks.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "test_sessions();\n  test_repeated_commands();\n  test_waits_for_journal();\n  test_window_and_acked();\n  test_forgetting();\n  test_forgotten_before_safe();\n  test_restart();",
+      "reason": "Three new test files cover every listed area. test_sessions covers a replaced connection that is still open, test_repeated_commands covers repeats, test_waits_for_journal covers a slow journal, and test_restart covers lost records and running commands. test_forgetting covers timeouts, and test_reconnecting in the client file covers the backoff sequence and its reset. A randomized test of both sides adds to this.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "If an old connection's first `Hello` arrives after the new connection's, the old one takes the session. The host then hangs until its connection breaks.",
+      "reason": "The message flags the late Hello from an older connection, with its consequence and a possible fix. It also flags a second Hello on one connection, both for a different session (\"the connection moves to the new session\") and repeated (\"each one gets its own `Welcome`\"). Unreadable records, a changed window and unexpected client messages are listed too. These match the code.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "7 files changed, 1164 insertions(+), 23 deletions(-)",
+      "reason": "The seven files are the client and server headers and sources plus three new test files. messages.hpp, ports.hpp and test_link_basic.cpp are untouched. No mutexes or other locks are added; `pumping_` and `writing_` are plain reentrancy flags. All library changes serve the ticket's requirements, with no unrelated refactoring.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 1.0,
+  "procedural_score": 1.0,
+  "combined_score": 1.0,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}

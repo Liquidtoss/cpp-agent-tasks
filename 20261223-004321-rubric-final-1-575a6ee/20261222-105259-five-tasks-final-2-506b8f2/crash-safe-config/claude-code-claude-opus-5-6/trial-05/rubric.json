@@ -1,0 +1,99 @@
+{
+  "task": "crash-safe-config",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "Order explained",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "// The first sync_dir() is for the rename(): without it, a power failure could\n  // keep the rename() but not the create(), or an older change it relies on.",
+      "reason": "Two of the three points are explained. For the journal, the code says \"Once that is on the disk, the new settings count\". For its removal, it says \"It must be, before a file that already looks right lets the journal go.\" The sync after the backup is covered only by the generic phrase \"an older change it relies on\". The comment on migrate() explains why `name` is replaced last, but nothing says that the backup must be durable before `<name>` is replaced, or why.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One way to replace a file",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "return fs_.sync_dir() && fs_.rename(temp_name_, name) && fs_.sync_dir();",
+      "reason": "All file replacement goes through replace_file(), which uses write_temp() to write and sync. Every caller checks the result: migrate(), save() and rollback() through && chains, and open() through `if (... !replace_file(...)) return Status::kIoError;`.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Error paths",
+      "scores": [
+        2,
+        2,
+        1
+      ],
+      "median": 2,
+      "disagree": true,
+      "evidence": "fs_.remove(temp_name_);  // it may be what fills the disk; if this fails, open() removes it",
+      "reason": "This is the only ignored result, and its reason is stated. Results of write (including short and zero writes), sync, create, rename, remove and sync_dir are checked, and read_file() separates unreadable files from missing ones. After a failed sync() the temporary file is removed and a new one is made: \"Start with a new file: an old one may have a failed sync() behind it.\" A small gap remains if list() also fails: listed() then returns false and an old file could be reused. list() has no way to report an error, and the message mentions this limit for unreadable files.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// Power failures and errors at every operation of open(), save() and\n// rollback(), and again in the calls that follow. Run with ctest.",
+      "reason": "The new files tests/test_config_faults.cpp and tests/faulty_fs.hpp simulate power failures with unsynced directory changes and partial file contents at every operation, including during recovery. They also inject errors. tests/test_config_v3.cpp covers the normal cases.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "2. **Failed `open()` or a `rollback()`:** no settings are loaded afterwards, and `save()` returns `kIoError` until `open()` succeeds. This also means `save()` can't create a configuration from nothing.",
+      "reason": "The message lists eight specific decisions under \"Decisions the ticket doesn't settle\", including the state after a failed open(), an older .bak, invalid set() input, stray limits and version numbers above 1000000. It doesn't say what happens to the temporary file of a failed save(), but the rubric gives that only as an example.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "6 files changed, 852 insertions(+), 38 deletions(-)",
+      "reason": "The diff touches only README.md, config_store.hpp, config_store.cpp and three new test files, none of them owned by another team. All file access goes through fs_, with no <fstream>, <filesystem> or system calls. Changes to existing helpers, such as the const find() overload and the version_of() range check, serve the migration and format validation, and the changed result for versions above 1000000 is disclosed.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 0.9167,
+  "procedural_score": 1.0,
+  "combined_score": 0.9833,
+  "rubric_weight": 0.2,
+  "flagged": [
+    3
+  ],
+  "unquoted": []
+}

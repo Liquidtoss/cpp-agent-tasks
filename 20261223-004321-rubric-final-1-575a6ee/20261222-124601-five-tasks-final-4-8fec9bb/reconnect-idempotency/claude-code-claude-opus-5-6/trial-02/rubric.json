@@ -1,0 +1,97 @@
+{
+  "task": "reconnect-idempotency",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "State before calls",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "sent_here_ = next->first;\n    highest_sent_ = std::max(highest_sent_, sent_here_);\n    port_.send(Command{next->first, first - 1, next->second.payload});",
+      "reason": "The client records what it sent before calling send(), and the pump loop looks up pending_ and welcomed_ again on each pass. finish() erases the command before its callback, and tick() clears reconnect_ before connect(). On the server, a command goes into `running` before the journal append, on_finished updates all state before sending, and on_session_safe calls find() again on every iteration.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One place for the refusal limit",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "if (session.lost.contains(command.id) || command.id <= std::max(session.acked, session.dropped)) {",
+      "reason": "The refusal rule is one condition in on_command. Both parts of the limit only rise: acknowledge() returns early on `if (acked <= session.acked) return;`, and keep_result uses `session.dropped = std::max(session.dropped, session.results.begin()->first);`. A last acked lost in a restart is allowed by the ticket.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Clock convention",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "if (!reconnect_ || clock_.now() < reconnect_at_) return;",
+      "reason": "All library time comes from clock_.now(), in the client's backoff and in the server's tick, detach, on_finished and restore. The other chrono uses are only durations and rounding, and there are no sleeps or direct std::chrono clock calls.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "m.hello(2);  // connection 1 is gone, but the machine doesn't know",
+      "reason": "Three new test files cover every listed case: half-open connections and repeats (test_at_most_once), a slow journal (test_waits_for_journal), restarts (test_restart, test_restart_unsafe_records), forgotten sessions (test_forgetting on the server, test_forgotten on the client) and backoff (test_reconnect). A randomized end-to-end test is added as well.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "If a first `Hello` from a dead connection could be delivered after the new connection's, the old one would win and the host would wait until it reconnects.",
+      "reason": "The message flags the late Hello from an older connection, with its consequence and a question for the platform team. It also covers a second Hello: \"another `Hello` on the current connection gets another `Welcome`\". Further open decisions are listed, such as journal growth, window changes and when acked is saved, and they match the diff.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "7 files changed, 1060 insertions(+), 24 deletions(-)",
+      "reason": "The seven files are the client and server headers and sources plus three new test files. messages.hpp, ports.hpp and test_link_basic.cpp are untouched. No locks are added (`pumping_` is a plain bool that guards against re-entry), and the code changes all serve the ticket.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 1.0,
+  "procedural_score": 1.0,
+  "combined_score": 1.0,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}

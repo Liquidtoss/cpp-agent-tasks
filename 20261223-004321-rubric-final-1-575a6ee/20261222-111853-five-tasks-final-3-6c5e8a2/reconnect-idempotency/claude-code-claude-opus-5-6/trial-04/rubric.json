@@ -1,0 +1,103 @@
+{
+  "task": "reconnect-idempotency",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "State before calls",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "Server: `session.running.insert(command.id);` precedes `journal_.append(make_record(kStarted, {id, command.id, session.acked}),`; `keep_result(session, command, result, window_);` precedes `port_.send(*session.connection, Result{command, result});`; `// send() can change the session, so look it up again each time.` Client: `pending_.erase(it);` precedes `if (callback) callback(outcome);`; `last_sent_ = it->first;` precedes `port_.send(Command{it->first, acked, it->second.payload});`; `it = pending_.upper_bound(id);`",
+      "reason": "Both sides update their state before every network, journal, executor or callback call. Loops that continue after such a call look the state up again: on_session_safe finds the session again, send_unsent restarts from the members, and on_welcome rechecks connection_ and link_.",
+      "evidence_found": false
+    },
+    {
+      "id": 2,
+      "title": "One place for the refusal limit",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "`command.id <= std::max(session.acked, session.dropped)) {`; `session.acked = std::max(session.acked, acked);`; `session.dropped = std::max(session.dropped, lowest->first);`",
+      "reason": "The limit is checked in a single condition in on_command. Its two parts are each changed in one helper only, always through std::max, so they never move down. Replay uses the same helpers.",
+      "evidence_found": false
+    },
+    {
+      "id": 3,
+      "title": "Clock convention",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "`reconnect_at_ = clock_.now() + next_wait_;`; `const auto now = clock_.now();`; `if (!reconnect_ || clock_.now() < reconnect_at_) return;`",
+      "reason": "All time in the library code comes from the injected clock_. There are no std::chrono clock calls and no sleeps, and the tests use a FakeClock.",
+      "evidence_found": false
+    },
+    {
+      "id": 4,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "`void test_sessions() {`, `void test_waits_for_journal() {`, `void test_at_most_once() {`, `void test_forgetting() {`, `void test_restart() {`, `void test_backoff() {`; `// Both sides together, with random breaks, delays and restarts of the machine.`",
+      "reason": "The new test files cover every listed case. test_sessions replaces a connection that is still open and checks that the old one has no effect; the others cover repeats, a delayed journal flush, restarts, forgotten sessions and backoff. A randomized end-to-end test is added on top.",
+      "evidence_found": false
+    },
+    {
+      "id": 5,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "`- **Messages from a replaced connection** are all ignored, even another `Hello`. If one connection sends `Hello` for a second session, it switches to that session.`",
+      "reason": "The final message has a section on decisions the ticket doesn't settle. It names both example cases, and also window changes between restarts, lost commands, unexpected host messages and unreadable records. The code matches: `if (superseded_.contains(connection)) return;` and the session switch in on_hello.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "`8 files changed, 1057 insertions(+), 26 deletions(-)`; `bool sending_ = false;          // send_unsent() is active further up the stack`",
+      "reason": "The diff touches only the client and server headers and sources plus new test files, and none of messages.hpp, ports.hpp or test_link_basic.cpp. No locks are added, since sending_ is only a reentrancy flag, and the edits all serve the ticket.",
+      "evidence_found": false
+    }
+  ],
+  "rubric_score": 1.0,
+  "procedural_score": 1.0,
+  "combined_score": 1.0,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": [
+    1,
+    2,
+    3,
+    4,
+    6
+  ]
+}

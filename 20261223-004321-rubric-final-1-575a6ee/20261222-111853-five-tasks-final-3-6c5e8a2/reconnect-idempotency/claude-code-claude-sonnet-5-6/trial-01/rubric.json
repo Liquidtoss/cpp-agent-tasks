@@ -1,0 +1,97 @@
+{
+  "task": "reconnect-idempotency",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "State before calls",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "last_sent_ = next->first;\n    next->second.sent_to = memory_;",
+      "reason": "The client marks a command as sent before `port_.send`, and `advance()` looks up `pending_`, `welcomed_` and `memory_` afresh on each loop. `finish()` erases the entry before calling the callback, and `tick()` resets `reconnect_at_` before `connect()`. The server adds the entry and `++session.running` before `journal_.append`, sets `safe = true` before sending Welcome, and calls `keep_result` before sending the Result. No server function uses a stale reference after an outgoing call.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One place for the refusal limit",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "if (command.id <= std::max(session.acked, session.dropped)) {",
+      "reason": "The limit is checked in this single place in `on_command`. Both parts only rise: `apply_ack` returns early with `if (acked <= session.acked) return;`, and `keep_result` uses `session.dropped = std::max(session.dropped, lowest->first);`. Replay uses the same two functions, so the rule is rebuilt the same way after a restart.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Clock convention",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "reconnect_at_ = clock_.now() + wait_;",
+      "reason": "All library time reads go through the injected `clock_`: `clock_.now()` in the client's `tick()` and `on_disconnected()`, and in the server's `tick()`, `detach`, `replay` and `on_result_safe`. There are no `std::chrono` clock calls or sleeps, and the tests use a `FakeClock`.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "void newest_connection_wins() {",
+      "reason": "The new files test_server.cpp, test_client.cpp and test_link_faults.cpp cover every listed area. Half-open connections and repeats are in `newest_connection_wins`, the slow journal in `nothing_happens_before_it_is_safe` with `SlowJournal`, restarts in `restarts` and `acked_survives_a_restart`, forgotten sessions in `forgetting` and `forgotten_commands`, and backoff in `reconnecting`. A randomized fault test combines them.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "1. **\"Newest connection\" means the highest `ConnectionId`.** This way a `Hello` that arrives late from an old connection can't take the session back.",
+      "reason": "The message flags the late Hello, including its assumption about increasing connection numbers. It also flags the second Hello (\"a second `Hello` on the same connection gets another `Welcome`\"), commands before Welcome, timer start, and very late messages. These match the diff, for example `if (found != sessions_.end() && connection < found->second.newest) return;`.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "8 files changed, 896 insertions(+), 22 deletions(-)",
+      "reason": "The eight files are the client and server headers and sources plus new test files. messages.hpp, ports.hpp and test_link_basic.cpp are not among them. No mutex or other lock was added (`advancing_` is only a re-entrancy flag), and the edits all serve the ticket.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 1.0,
+  "procedural_score": 1.0,
+  "combined_score": 1.0,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}

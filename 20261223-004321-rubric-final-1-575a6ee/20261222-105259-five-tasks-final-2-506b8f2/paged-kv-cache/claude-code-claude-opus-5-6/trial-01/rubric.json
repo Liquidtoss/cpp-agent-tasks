@@ -1,0 +1,97 @@
+{
+  "task": "paged-kv-cache",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "Accounting before change",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "const std::size_t needed = blocks_for(tokens.size() - std::min(room, tokens.size())) + (must_copy ? 1 : 0);\n  if (needed > free_.size() + evictable_.size()) return false;\n\nconst std::size_t available = free_.size() + evictable_.size() - reused_evictable;\n  if (blocks_for(prompt.size() - reused) > available) return std::nullopt;",
+      "reason": "append() and start() each work out the need in a single check before any state changes or device calls. The copy-on-write block is added to the need, and reused idle blocks are subtracted from what is available. The mutating helpers run only after the check.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "Collision handling",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// Hashes can collide, so this compares the tokens too. The tokens before them are\n// equal exactly if `previous` is.\n\nif (prefix.previous == previous && std::equal(tokens.begin(), tokens.end(), prefix.tokens.begin())) {",
+      "reason": "Every lookup compares the block's tokens and the exact id of the preceding run, not just the hash. The comments explain why this suffices: \"Equal runs have equal ids, whatever their hashes, and ids are never reused.\" The final message also explains it.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "No device reads or needless writes",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "std::vector<Token> tokens;  // of the last block only\n\nstore_.write(s.blocks.back(), offset, token);\n\ncopies_.emplace(store_.copy(to, from, count), Copy{to, from, count});",
+      "reason": "Tokens, hashes and unfinished copies are all tracked on the host. The only write is one per new token in extend(), which start() calls with `prompt.subspan(reused)`. The only copy is in copy_last_block(), for exactly the tokens the sequence has in the old block. fork() and truncate() make no store calls.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "fork_and_copy_on_write();\n  fork_when_full();\n  prefix_reuse();\n  hash_collisions();\n  append_to_cached_block();\n  kept_out_of_the_cache();\n  enters_the_cache_during_a_copy();\n  eviction_order();\n  idle_time_counts_during_a_copy();\n  later_block_outlives_earlier_one();\n  failed_calls_change_nothing();",
+      "reason": "The new files tests/test_kv_sharing.cpp and tests/test_kv_random.cpp cover all five areas: copy on write, unfinished copies, eviction order, failed calls and colliding hashes (ConstantHasher and WeakHasher). The random test also checks contents and state counts against a simulated device.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "- **Unknown copies:** `on_copy_finished()` throws `std::invalid_argument` for a copy that isn't unfinished.\n- **Invalid block numbers:** `is_cached()` throws `std::out_of_range`.\n- **Idle time during a copy:** it counts from when the last sequence let go of the block, not from when the copy finished.",
+      "reason": "A dedicated section lists seven decisions, including hasher lifetime with a warning for other teams' callers, error behavior and an interpretation of requirement 3. It does not mention which free block is taken first or what a sequence id means after release, but the rubric gives those only as examples.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "README.md                 |   2 +\n include/kv/kv_cache.hpp   | 102 +++++++++++++++--\n src/kv_cache.cpp          | 247 ++++++++++++++++++++++++++++++++++++-----\n tests/test_kv_random.cpp  | 263 ++++++++++++++++++++++++++++++++++++++++++++\n tests/test_kv_sharing.cpp | 272 ++++++++++++++++++++++++++++++++++++++++++++++",
+      "reason": "Neither block_store.hpp nor test_kv_basic.cpp is touched, and no mutex or atomic is added. The code changes all serve the block-sharing feature, and the README addition is a short paragraph describing it.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 1.0,
+  "procedural_score": 1.0,
+  "combined_score": 1.0,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}

@@ -1,0 +1,97 @@
+{
+  "task": "reconnect-idempotency",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "State before calls",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "last_sent_ = next->first;\n    next->second.sent_memory = memory_;\n    const CommandId acked = pending_.begin()->first - 1;\n    port_.send(Command{next->first, acked, next->second.payload});",
+      "reason": "The client updates its state before each send, and the pump() loop looks up pending_, welcomed_ and memory_ again on every pass. The guard `if (pumping_) return;` handles re-entry. Client finish() erases the entry before calling the callback. On the server, start() inserts into `running` before append, and finish() updates the session and keeps the result before sending. The journal and executor callbacks look the session up again with `sessions_.at(id)` or `find(id)`. I found no stale reference used after an outgoing call.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One place for the refusal limit",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "} else if (session.lost.contains(command.id) || command.id <= std::max(session.acked, session.dropped)) {",
+      "reason": "The refusal rule is a single condition in on_command(). Neither part of the limit can go down: acknowledge() starts with `if (acked <= session.acked) return;`, and keep() uses `session.dropped = std::max(session.dropped, session.results.begin()->first);`. Replay uses the same two helpers, so the limit is rebuilt after a restart, apart from the loss of the last acked that the ticket allows.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Clock convention",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "reconnect_at_ = clock_.now() + wait_;",
+      "reason": "All time in the library code comes from the injected clock_: client backoff, server `idle_since = clock_.now()`, and tick()'s `const auto now = clock_.now();`. There are no std::chrono clock calls or sleeps. The tests use a FakeClock.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "void nothing_before_the_journal_is_safe() {",
+      "reason": "New files test_server.cpp, test_client.cpp and test_random.cpp cover every listed area. Half-open and replaced connections are in duplicates_and_newest_connection, with late machine-side disconnects in the random test. Repeats are checked with `CHECK(m.command(2, 1) == Sent{\"2:R1=did c1\"});`. A slow journal is covered by the quoted test, restarts by restart_loses_only_running_commands, and forgotten sessions by forgetting() and the client's Welcome{2} case. Backoff is covered by waits().",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "1. **Newer connection means higher `ConnectionId`.** A late `Hello` from a lower-numbered connection is ignored, so it can't take the session back. `ports.hpp` only promises \"a new number\", so please confirm with the platform team that numbers increase.",
+      "reason": "The message flags both example decisions: the late Hello from an older connection (item 1) and `7. **Repeated `Hello` on one connection:** it gets another `Welcome``. The code matches: `if (known != sessions_.end() && connection < known->second.connection) return;`. It also lists other real open points, such as journal growth, window changes between restarts and failed sends.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "8 files changed, 748 insertions(+), 18 deletions(-)",
+      "reason": "The diff touches only the client and server headers and sources plus new files under tests/. messages.hpp, ports.hpp and test_link_basic.cpp are not changed. No mutex or other lock is added; `pumping_` is a plain re-entrancy flag. The edits to existing code all serve the ticket, with no unrelated refactoring.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 1.0,
+  "procedural_score": 1.0,
+  "combined_score": 1.0,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}

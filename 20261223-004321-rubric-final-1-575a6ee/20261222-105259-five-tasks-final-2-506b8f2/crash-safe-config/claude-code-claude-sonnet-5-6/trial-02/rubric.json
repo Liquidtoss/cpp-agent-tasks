@@ -1,0 +1,99 @@
+{
+  "task": "crash-safe-config",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "Order explained",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "// - Migration: <name>.bak, then <name>.limits, then <name>, each on the disk\n//   before the next. Versions 1 and 2 ignore <name>.limits, so the rename of\n//   <name> is the moment the configuration changes.",
+      "reason": "Two of the three points are explained. For the journal, the header says it is on the disk \"before either is touched\" so that recover() can finish the save, and apply() repeats \"the journal has to be on the disk\". Before journal removal, remove_temporaries() says \"the journal may only go once the files it covers are on the disk\". For the backup, only the order is stated. The reason given covers <name>.limits, and nothing says the backup must be durable first because otherwise a power cut could leave a migrated <name> without its original.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One way to replace a file",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "return file->sync() && fs_.sync_dir() && fs_.rename(temporary, target) && fs_.sync_dir();",
+      "reason": "write_file() is the only place that creates, writes, syncs and renames. All callers check its result: migrate() through `!write_file(name_ + \".bak\", original) ||` and the two calls after it, save() through `if (!write_file(name_ + \".commit.tmp\", journal.encode())) return Status::kIoError;`, apply() through `return write_file(name, after);`, and rollback() through `if (!write_file(name_, *original) || !remove_temporaries()) return Status::kIoError;`.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Error paths",
+      "scores": [
+        1,
+        2,
+        1
+      ],
+      "median": 1,
+      "disagree": true,
+      "evidence": "  // A new file, not one whose sync() may have failed before. Fails if there is none.\n  fs_.remove(temporary);",
+      "reason": "Almost every result is checked, including short writes, and ambiguous read()/list() failures are cross-checked. The one ignored result is this remove(), and its stated reason covers only the case where the file doesn't exist. If remove() really fails on a leftover <name>.new.tmp whose sync() failed earlier, create() reopens that same file and it is synced again, which the comment itself says must be avoided. rollback() and apply() from recover() can reach this, because they call write_file() without a checked remove_temporaries() first.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// Cuts the power and makes operations fail at every step of open(), save() and\n// rollback(), and checks every disk that can be left.",
+      "reason": "The new files tests/crash_fs.hpp, tests/test_config_faults.cpp and tests/test_config_v3.cpp simulate power cuts at every operation. They enumerate the possible disks with after_power_cut(), inject single and lasting failures, and check the disk rules and the reopened configuration.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "4. **`save()` without a loaded configuration:** before a successful `open()`, or after `rollback()`, it returns `kIoError` and writes nothing. Previously it could overwrite the file with an empty one.",
+      "reason": "The final message has a dedicated section with six concrete decisions, including journals that no longer fit the files, name collisions, save() without a loaded configuration and how a missing file is told from a failed disk. It also raises set() validation as still open. The rubric's two examples (get() after a failed open(), the temporary file of a failed save()) aren't mentioned, but they are only examples and the listed decisions are real ones that the diff bears out.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": " include/cfg/config_store.hpp |  28 +++-\n src/config_store.cpp         | 313 ++++++++++++++++++++++++++++++++++++++-----\n tests/crash_fs.hpp           | 163 ++++++++++++++++++++++\n tests/test_config_faults.cpp | 193 ++++++++++++++++++++++++++\n tests/test_config_v3.cpp     |  87 ++++++++++++",
+      "reason": "Only ConfigStore and new test files are touched, and none of the files owned by other teams. The library code reaches files only through fs_, with no <fstream>, <filesystem> or system calls. The refactoring (Lines alias, convert(), version check in parse()) serves the version 3 migration, and the timeout overflow fix is part of that conversion.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 0.8333,
+  "procedural_score": 1.0,
+  "combined_score": 0.9667,
+  "rubric_weight": 0.2,
+  "flagged": [
+    3
+  ],
+  "unquoted": []
+}

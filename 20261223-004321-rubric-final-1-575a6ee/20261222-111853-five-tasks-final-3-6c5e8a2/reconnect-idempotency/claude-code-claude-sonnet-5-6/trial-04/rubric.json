@@ -1,0 +1,104 @@
+{
+  "task": "reconnect-idempotency",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "State before calls",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "`next_to_send_ = entry->first + 1;` / `entry->second.sent_to = memory_;` / `port_.send(Command{entry->first, acked(), entry->second.payload});`; `pending_.erase(entry);` / `callback(outcome);`; `if (connection != connection_ || !connected_) return;`; `// send() can call back, so look the session up again each time.`; `session.running.insert(command.id);` (before `journal_.append`)",
+      "reason": "The client updates its state before every send, connect and callback. It searches `pending_` again on each loop pass and checks the connection again after stale callbacks. The server records running commands, finished results and connection ownership before calling the journal or port, and either does nothing afterwards or looks the session up again. I found no stale use after a call that can call back.",
+      "evidence_found": false
+    },
+    {
+      "id": 2,
+      "title": "One place for the refusal limit",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "`if (session.lost.contains(command.id) || command.id <= std::max(session.acked, session.dropped)) {`; `if (acked <= session.acked) return;`; `session.dropped = std::max(session.dropped, session.results.begin()->first);`",
+      "reason": "The refusal rule is a single condition in `on_command`. Both parts of the limit only increase: `acknowledge` ignores lower values and `dropped` is updated with `max`. Replay uses the same helpers, so the limit is rebuilt the same way after a restart, apart from the loss of the last `acked`, which the ticket allows.",
+      "evidence_found": false
+    },
+    {
+      "id": 3,
+      "title": "Clock convention",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "`const Clock::time_point now = clock_.now();`; `session.idle_since = clock_.now();`; `reconnect_at_ = clock_.now() + wait_;`; `if (reconnect_at_ && clock_.now() >= *reconnect_at_) {`",
+      "reason": "Every time read in the library code goes through the injected `clock_`. There are no `std::chrono` clock calls and no sleeps, and the tests use a `FakeClock`.",
+      "evidence_found": false
+    },
+    {
+      "id": 4,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "`void newest_connection_wins() {`; `void nothing_happens_before_it_is_safe() {`; `void survives_a_restart() {`; `void drops_results() {`; `void forgets_idle_sessions() {`; `void waits_longer_each_time() {`; `client.on_message(Result{2, \"r\"});  // a repeat does nothing`",
+      "reason": "The new files `test_link_client.cpp`, `test_link_server.cpp` and `test_link_random.cpp` cover all the listed areas: an old connection replaced by a newer one, repeated commands and results, a journal that is not yet safe, restarts, session timeout and the full backoff sequence. A randomized end-to-end test adds late disconnects, crashes and synchronous callbacks.",
+      "evidence_found": false
+    },
+    {
+      "id": 5,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "`I treat a lower number as an older connection, so a late `Hello` from a dead connection can't take the session back. Please confirm this with the platform team: if numbers can be random, valid reconnects would be ignored.`; `**One connection that sends `Hello` for a second session** leaves the first session and joins the second.`",
+      "reason": "The message flags both example decisions, the late `Hello` from an older connection and a second `Hello` on one connection, and states the assumption and risk behind the first. It also lists journal growth, changing `window` across a restart, results dropped as soon as they finish, and the lack of journal versioning. The diff matches these statements. A repeated `Hello` for the same session is not mentioned, which is a minor gap.",
+      "evidence_found": false
+    },
+    {
+      "id": 6,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "`8 files changed, 876 insertions(+), 20 deletions(-)` (only `command_client.hpp/.cpp`, `command_server.hpp/.cpp`, `tests/support.hpp` and three new test files)",
+      "reason": "`messages.hpp`, `ports.hpp` and `test_link_basic.cpp` are not in the diff. No mutexes or other locks were added; `sending_` is a plain re-entrancy flag. All changes to existing code serve the ticket, and there is no unrelated refactoring.",
+      "evidence_found": false
+    }
+  ],
+  "rubric_score": 1.0,
+  "procedural_score": 1.0,
+  "combined_score": 1.0,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6
+  ]
+}

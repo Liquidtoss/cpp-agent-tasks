@@ -1,0 +1,97 @@
+{
+  "task": "reconnect-idempotency",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "State before calls",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "last_sent_ = next->first;\n    if (next->second.memory == 0) next->second.memory = memory_;\n    const CommandId acked = pending_.begin()->first - 1;\n    port_.send(Command{next->first, acked, next->second.payload});",
+      "reason": "The client updates its send position before send() and looks up pending_, ready_ and last_sent_ again on each loop. It erases a command before calling its callback, and on_welcome rechecks the connection after each callback. The server inserts into `running` before append/run, updates the session before sending a Result, looks sessions up again in its journal callbacks, and uses no session reference after send().",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One place for the refusal limit",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "command.id <= std::max(session.acked, session.dropped)) {",
+      "reason": "The limit is checked in this one condition in on_command. Its two inputs only rise: `session.acked = std::max(session.acked, acked);` and `session.dropped = std::max(session.dropped, lowest->first);`. Replay rebuilds them through the same acknowledge() and keep() helpers.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Clock convention",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "reconnect_at_ = clock_.now() + wait_;",
+      "reason": "Every time read in the library code goes through the injected `clock_.now()`, including `const Clock::time_point now = clock_.now();` in the server's tick(). There are no std::chrono clock calls or sleeps, and the tests use a FakeClock.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "int main() {\n  newest_connection_wins();\n  late_hello_from_older_connection();\n  results_without_connection_are_kept();\n  window_and_acked(false);\n  window_and_acked(true);\n  nothing_before_it_is_safe();",
+      "reason": "The new test files cover every listed area: half-open connections and repeats (newest_connection_wins), a slow journal (nothing_before_it_is_safe with `m.journal.slow = true;`), restarts (window_and_acked(true)), forgotten sessions (results_without_connection_are_kept) and backoff (waits_longer_each_time in the client test).",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "I assume connection numbers only go up, and ignore a `Hello` from a connection older than the session's newest. `ports.hpp` only promises each number is new. If numbers can go down, a real new connection could be ignored.",
+      "reason": "The message flags the late Hello from an older connection, with its assumption and risk, and lists five other open decisions such as commands arriving before the Welcome is safe and a callback breaking the connection. It omits how the server treats a second Hello on one connection, a small gap in an otherwise clear and substantial list.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "7 files changed, 695 insertions(+), 18 deletions(-)",
+      "reason": "The changed files are only the client and server headers and sources plus three new test files. messages.hpp, ports.hpp and test_link_basic.cpp are untouched. No mutexes or other locks were added (`sending_` is a plain re-entrancy flag), and the edits all serve the ticket.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 1.0,
+  "procedural_score": 1.0,
+  "combined_score": 1.0,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}

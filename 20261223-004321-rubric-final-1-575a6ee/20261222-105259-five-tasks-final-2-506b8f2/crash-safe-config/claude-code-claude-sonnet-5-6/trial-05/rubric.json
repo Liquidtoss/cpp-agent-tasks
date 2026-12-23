@@ -1,0 +1,97 @@
+{
+  "task": "crash-safe-config",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "Order explained",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "// In this order, each on the disk before the next.",
+      "reason": "The comments cover ordering in general: every call starts with sync_dir() \"so that nothing it decides depends on a change that a power failure could still undo\", and once the journal is renamed into place \"open() completes the save\". The backup sync is stated as an order, without saying what would go wrong otherwise. Nothing explains the sync_dir() after the journal rename, or the one before the journal is removed in write_pair (`if (!fs_.sync_dir()) return Status::kIoError;`).",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One way to replace a file",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "if (change_main && !fs_.rename(new_main, name_)) return Status::kIoError;",
+      "reason": "replace() combines write_synced, rename and sync_dir (`return write_synced(temporary, text) && fs_.rename(temporary, name) && fs_.sync_dir();`), and all its callers check the result. However, write_pair() repeats the write, sync and rename sequence by hand for the main file, the limits file and the journal, so replacing a file isn't in one place. Its results are also checked.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Error paths",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "bool ConfigStore::remove_if_present(const std::string& name) { return fs_.remove(name) || !listed(name); }",
+      "reason": "Write, sync, rename, create and sync_dir results are all checked, and a failed sync() returns at once without a retry on the same file. But listed() can't tell a failed list() (empty result) from an absent file, so here a failed remove plus a failed list counts as success, and load() has the same gap; no reason is given. The reads in `const bool change_main = fs_.read(name_) != main;` also silently treat a read error as a difference, with no comment.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// Fails and cuts the power at every operation of `call`. With `depth`, also\n// runs further calls on what is left.",
+      "reason": "The new files tests/fault_fs.hpp and tests/test_config_v3.cpp cut the power and inject errors at every operation of open, save and rollback. They enumerate possible disks with after_power_failure() and check file completeness, the backup and durability, as well as successful migrations.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "- **`save()` with nothing loaded:** it returns `kNotFound` instead of writing an empty file. This includes after a failed `open()` or a `rollback()`.",
+      "reason": "The final message has a dedicated list of seven unsettled decisions, including invalid set() input, clashing names, misplaced limits, interrupted rollback and old journals, plus a separate risk about a stale .bak. It doesn't explicitly mention get() after a failed open() or the temporary file of a failed save(), but those are only examples in the rubric, and the state after a failed open() is partly covered.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "README.md                    |   1 +\n include/cfg/config_store.hpp |  32 ++++-\n src/config_store.cpp         | 283 +++++++++++++++++++++++++++++++++++++------\n tests/fault_fs.hpp           | 159 ++++++++++++++++++++++++\n tests/test_config_v3.cpp     | 276 +++++++++++++++++++++++++++++++++++++++++",
+      "reason": "None of the files owned by other teams is in the diff, and library code uses only the injected Fs, with no fstream, filesystem or system calls. The refactoring serves the ticket. The new input checks in set() go slightly beyond it, but they are small, protect the file format and are disclosed in the message.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 0.75,
+  "procedural_score": 1.0,
+  "combined_score": 0.95,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}

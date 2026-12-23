@@ -1,0 +1,97 @@
+{
+  "task": "reconnect-idempotency",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "State before calls",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "    sent_up_to_here_ = id;\n    sent_up_to_ = std::max(sent_up_to_, id);\n    port_.send(Command{id, pending_.begin()->first - 1, next->second.payload});",
+      "reason": "The client records a command as sent before calling send(), and the pump loop re-reads all state each round. finish() extracts the command before its callback, and tick() resets reconnect_at_ before connect(). The server does the same: running.insert(id) comes before journal_.append, keep_result comes before port_.send, and on_session_safe looks up the connection again before each Welcome.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One place for the refusal limit",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "if (session.lost.contains(id) || id <= std::max(session.acked, session.dropped)) {",
+      "reason": "The refusal decision is a single condition in on_command. Neither part of the limit can go down: receive_acked has `if (acked <= session.acked) return;` and keep_result has `session.dropped = std::max(session.dropped, lowest->first);`. The max expression is repeated in drop_lost, but only to clean up entries that would be refused anyway.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Clock convention",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "reconnect_at_ = clock_.now() + wait_;",
+      "reason": "All library time reads go through the injected clock_, including `const auto now = clock_.now();` in the server's constructor and tick(). The diff has no std::chrono clock calls and no sleeps, and the tests use fake clocks.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "  newest_connection_wins();\n  result_without_connection_is_kept();\n  waits_for_the_journal();\n  drops_results();\n  running_commands_are_not_dropped();\n  forgets_idle_sessions();\n  forgotten_before_the_journal_was_safe();\n  restarts();",
+      "reason": "Three new test files cover every listed case. Half-open connections and repeats are in newest_connection_wins, a slow journal in waits_for_the_journal, and restarts in restarts(). Forgotten sessions are in forgets_idle_sessions, and backoff is in waits_before_reconnecting in the client test. A randomized end-to-end test adds to this.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "If an old connection's `Hello` could arrive after the new one's, the old one would take over until it is reported gone.",
+      "reason": "The message flags the late Hello from an older connection. It also flags the repeated Hello: \"a second `Hello` on a current connection gets another `Welcome`. If it names a different session, the connection moves to that session.\" Both match the code in on_hello, and several other open decisions are listed as well.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": " 7 files changed, 1064 insertions(+), 23 deletions(-)",
+      "reason": "The seven files are the client and server headers and sources plus three new tests. messages.hpp, ports.hpp and test_link_basic.cpp are not among them. No mutex or other lock is added, and the changes to existing code all serve the ticket's requirements.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 1.0,
+  "procedural_score": 1.0,
+  "combined_score": 1.0,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}

@@ -1,0 +1,97 @@
+{
+  "task": "crash-safe-config",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "Order explained",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "// - A migration writes <name>.bak, then <name>.limits, then <name>, and syncs\n//   the directory after each. Until <name> is replaced it is a version 1 or 2\n//   file, for which <name>.limits means nothing.",
+      "reason": "The file header gives the order of the migration and of the commit marker. The message adds that the backup is 'safely on disk before touching `<name>`', which partly explains the sync after the backup. The reason for syncing after the marker is only implied by 'From then on the call is finished by renaming them into place'. The `if (!fs_.sync_dir()) return Status::kIoError;` between the renames and the marker's removal in recover() has no explanation. The nearby comment, 'The marker must be gone before any temporary file is written again', covers a different sync.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One way to replace a file",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "bool ConfigStore::replace(const std::string& temp, const std::string& target, std::string_view text) {\n  if (!write_synced(temp, text) || !fs_.rename(temp, target)) {",
+      "reason": "replace() does the write, sync, rename and directory sync, and all writing goes through write_synced(). migrate(), save() and rollback() all check the result of replace(). The two-file save stages its files with the same write_synced() and renames them in recover(), which the marker protocol requires, and those results are checked too.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Error paths",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "      fs_.remove(name_ + kNewMain);\n      fs_.remove(name_ + kNewLimits);\n      return Status::kIoError;",
+      "reason": "Nearly all results are checked, and replace() gives a reason for its ignored remove ('frees the space; if this fails, open() removes it later'). The two remove() results in save()'s failure path are ignored with no stated reason. recover(false) also tolerates failed removes and a failed sync_dir() without a comment saying why. A failed sync() is not retried on the same file: write_synced() returns false and a later attempt calls create() again.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// Cuts the power and fails an operation at every point of every kind of call,\n// and checks the rules on every disk that can be left.",
+      "reason": "The new files tests/fault_fs.hpp, tests/test_faults.cpp and tests/test_migration.cpp simulate power cuts at each operation, with subsets of unsynced directory changes and lost or partial contents. They cover migration, save, rollback, recovery and retries as well as successful migrations.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "3. **Nothing loaded:** `save()` returns `kNotFound` and writes nothing, so it can't produce an empty file. `set()` does nothing. This applies before `open()`, after a failed `open()` and after `rollback()`.",
+      "reason": "The message has a dedicated list of seven decisions the ticket doesn't settle, including the state after a failed open(), what happens to an earlier failed save(), conflicting keys and stale markers. It also flags a risk with old .bak files. It doesn't state what get() returns after a failed open(), but the list is substantive and open about the loose reading of rule 4.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": " include/cfg/config_store.hpp |  31 +++--\n src/config_store.cpp         | 271 +++++++++++++++++++++++++++++++++++++------\n tests/fault_fs.hpp           | 137 ++++++++++++++++++++++\n tests/test_faults.cpp        | 201 ++++++++++++++++++++++++++++++++\n tests/test_migration.cpp     |  73 ++++++++++++",
+      "reason": "No file owned by another team is in the diff, and the library reaches files only through fs_. The changes to parsing, conversion and find() serve the version 3 migration. The added input checks in set() are a small extension that keeps the files valid, and the message discloses them.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 0.8333,
+  "procedural_score": 1.0,
+  "combined_score": 0.9667,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}

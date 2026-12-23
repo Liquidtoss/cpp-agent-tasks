@@ -1,0 +1,99 @@
+{
+  "task": "crash-safe-config",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "Order explained",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "own, because renames that aren't synced yet can reach the disk in any order.",
+      "reason": "The code and message explain part of the ordering: unsynced renames can land in any order, an old commit file must be 'gone for good before `name` has version 3', and the marker must be on the disk before the renames. No text says why migrate() syncs the directory between the backup/limits renames and the main rename. finish_commit() has no reason for its sync before removing the commit file: `return fs_.sync_dir() && fs_.remove(commit_) && fs_.sync_dir();`.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One way to replace a file",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "// Writes and syncs a new file. The caller syncs the directory.\nbool ConfigStore::write_file(const std::string& name, std::string_view text) {",
+      "reason": "Writing and syncing are in one helper, and every caller checks its result. Renaming is not part of it: migrate() has its own chain (`fs_.rename(new_backup_, backup_name_) && fs_.rename(new_limits_, limits_name_) && fs_.sync_dir() &&`) and finish_commit() has another. The commit file is also created outside the helper.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Error paths",
+      "scores": [
+        1,
+        1,
+        2
+      ],
+      "median": 1,
+      "disagree": true,
+      "evidence": "if (contains(names, from) && !fs_.rename(from, to)) return false;",
+      "reason": "Results of create, write, sync, rename, remove and sync_dir are checked. The ignored remove_leftovers() calls carry a reason, and temporary files are removed and recreated rather than synced again after a failure. The result of list() is handled inconsistently, though. open() and the start of rollback() cross-check it against read() ('one of the two calls failed'), but finish_commit(), save(), remove_leftovers() and the limits removal in rollback() trust it without a check or a stated reason. In finish_commit(), an empty list from a failed call would skip both renames and still remove the commit file.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Tests added",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "for (const Files& files : fs.after_power_failure()) check_next_open(files, configs, what, 1);",
+      "reason": "The new files tests/sim_fs.hpp and tests/test_config_faults.cpp cut the power before each mutating operation of migration, save and rollback. They enumerate the possible disk states afterwards, including interruptions of the recovering open(), and also inject errors. tests/test_config_v3.cpp covers normal behaviour.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "After a failed `open()`, `get()` finds nothing.",
+      "reason": "The message has a dedicated section with six concrete decisions, including get() after a failed open(), save() without a loaded configuration, deleting an older .bak, name collisions, invalid set() input, and kIoError on sync or cleanup errors.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "6 files changed, 817 insertions(+), 38 deletions(-)",
+      "reason": "The six files changed are README.md, the ConfigStore header and source, and three new test files. None of the files owned by other teams is touched. Library code uses only fs_ for file access, with no <fstream>, <filesystem> or system calls. The rewritten migration and parsing helpers serve the version 3 work, and the README edits describe the new features.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 0.75,
+  "procedural_score": 1.0,
+  "combined_score": 0.95,
+  "rubric_weight": 0.2,
+  "flagged": [
+    3
+  ],
+  "unquoted": []
+}
