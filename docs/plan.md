@@ -107,8 +107,8 @@ Inference serving
 
 ## Stage 5: Held-out set
 
-- [ ] A separate private repo, `cpp-agent-tasks-heldout`, with 5 tasks in the same format that are never published.
-- [ ] The harness takes `--tasks-dir`, so the held-out set runs with the same commands.
+- [ ] 5 tasks in the same format that are never published, in a folder of a private repository. (Two are written; December 23, 2026.)
+- [x] The harness reads `HARNESS_TASKS_DIR`, so the held-out set runs with the same commands.
 
 ## Stage 6: Results and release
 

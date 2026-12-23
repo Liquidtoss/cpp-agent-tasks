@@ -43,7 +43,8 @@ On December 23, a judge model (Opus 5.6, without tools) scored the code changes 
 | `paged-kv-cache` | 0.99 | 1.00 | |
 | **All** | **0.95** | **0.95** | |
 
-- **The judge was tested first.** On every task it had to give the reference solution full marks, except for the tests that references don't ship, and mark down broken versions that came with the same good message. It failed this at first on two tasks. One rubric item was unclear and got a sentence more. On the other task the judge was right: the event bus reference could hang when a handler's destructor subscribed while the bus was being destroyed. No check covers that case. The reference and its mutants are fixed, and no check or result changed.
+- **The judge passes a test on every task.** It must give the reference solution the marks it deserves, and mark down broken versions that come with the same good message. Two tasks failed this at first. On `arbiter-stuck-owner`, a rubric item was unclear and got a sentence more before the trials were judged.
+- **The judge found a bug in our own reference.** On `event-bus-reentrancy` it marked the reference down, and it was right: the bus could hang when a handler or its destructor subscribed while the bus was being destroyed. No check covers that case. The reference and its mutants are fixed, and no check or result changed. The reference's message described the old behavior, so this task passed the judge's test only after its trials had been judged. The rubric and the judge didn't change in between.
 - **It doesn't replace tests.** In both trials that failed a check, the judge accepted the code with the bug: it gave one full marks for error handling, and believed the comment that explains the other.
 - **It is steady.** The three judgments agreed on 586 of 600 item scores. For 27 of the 600, the quote wasn't found word for word in the agent's work.
 - **The judge is one of the two models it judges**, so the comparison between them says little.

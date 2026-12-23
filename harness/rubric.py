@@ -240,6 +240,13 @@ class ClaudeCodeJudge:
                 "--strict-mcp-config", "--max-budget-usd", str(self.max_budget_usd)]
         return argv + (["--effort", output["effort"]] if "effort" in output else [])
 
+    def _env(self) -> dict[str, str]:
+        """The environment without the API key, which Claude Code would use instead of the
+        subscription, and without attachments: the prompt holds what an agent wrote, and
+        Claude Code would replace a mention like @/some/file in it with the file."""
+        env = {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")}
+        return {**env, "CLAUDE_CODE_DISABLE_ATTACHMENTS": "1"}
+
     def __call__(self, body: dict) -> str:
         error = ""
         for attempt in range(1, self.attempts + 1):
@@ -248,7 +255,7 @@ class ClaudeCodeJudge:
             try:
                 with tempfile.TemporaryDirectory() as empty:
                     run = subprocess.run(self._argv(body), input=body["messages"][0]["content"], cwd=empty,
-                                         capture_output=True, text=True, timeout=self.timeout)
+                                         env=self._env(), capture_output=True, text=True, timeout=self.timeout)
                 reply = json.loads(run.stdout)
             except (json.JSONDecodeError, subprocess.TimeoutExpired) as e:
                 error = str(e)[:500]

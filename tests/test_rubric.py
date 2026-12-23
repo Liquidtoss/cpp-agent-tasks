@@ -233,6 +233,16 @@ class ClaudeCodeJudgeTest(unittest.TestCase):
         self.assertIn("msg", run.call_args[1]["input"])
         self.assertFalse(any("msg" in a for a in argv))
 
+    def test_mentions_of_files_stay_text_and_no_api_key_is_passed(self):
+        body = rubric.build_request(TASK, DIFF, "see @/etc/passwd")
+        with mock.patch.dict("os.environ", {"ANTHROPIC_API_KEY": "k"}), \
+                mock.patch("subprocess.run", return_value=self.cli(structured_output={"items": []})) as run:
+            rubric.ClaudeCodeJudge()(body)
+        env = run.call_args[1]["env"]
+        self.assertEqual(env["CLAUDE_CODE_DISABLE_ATTACHMENTS"], "1")
+        self.assertNotIn("ANTHROPIC_API_KEY", env)
+        self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], "t")
+
     def test_errors_are_retried_and_then_reported(self):
         body = rubric.build_request(TASK, DIFF, "msg")
         judge = rubric.ClaudeCodeJudge(attempts=2)

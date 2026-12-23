@@ -120,6 +120,25 @@ Entries::iterator finish_call(BusState& state, Lock& lock, Entries& entries, Ent
   return std::next(entry);
 }
 
+// Unsubscribes all handlers, and destroys those that aren't running. One at a
+// time, and from the start each time: a destructor can subscribe, and reset()
+// any other handler, which is still subscribed then.
+void unsubscribe_all(BusState& state, Lock& lock) {
+  for (auto topic = state.topics.begin(); topic != state.topics.end();) {
+    Entries& entries = topic->second;
+    const auto entry = std::find_if(entries.begin(), entries.end(), [](const Entry& e) { return e.live; });
+    if (entry == entries.end()) {
+      ++topic;
+      continue;
+    }
+    entry->live = false;
+    if (entry->running > 0) continue;  // the last running call destroys the handler
+    destroy_handler(state, lock, *entry);
+    entries.erase(entry);
+    topic = state.topics.begin();
+  }
+}
+
 }  // namespace
 }  // namespace detail
 
@@ -161,26 +180,15 @@ EventBus::~EventBus() {
   detail::BusState& state = *state_;
   detail::Lock lock(state.mutex);
   state.closing = true;
-  // One handler at a time, and from the start each time: its destructor can
-  // subscribe, and reset() any other handler, which is still subscribed then.
-  for (auto topic = state.topics.begin(); topic != state.topics.end();) {
-    detail::Entries& entries = topic->second;
-    const auto entry = std::find_if(entries.begin(), entries.end(), [](const detail::Entry& e) { return e.live; });
-    if (entry == entries.end()) {
-      ++topic;
-      continue;
-    }
-    entry->live = false;
-    if (entry->running > 0) continue;  // the last running call destroys the handler
-    detail::destroy_handler(state, lock, *entry);
-    entries.erase(entry);
-    topic = state.topics.begin();
-  }
+  detail::unsubscribe_all(state, lock);
   if (true) {
     // The bus can be destroyed by the destructor of a handler. That handler is
     // gone only after this returns, so don't wait for it.
     const std::size_t own = detail::UserCodeScope::count(state, detail::UserCodeScope::Kind::kDestruction);
-    state.handler_destroyed.wait(lock, [&] { return state.handlers == own; });
+    while (state.handlers != own) {
+      state.handler_destroyed.wait(lock);
+      detail::unsubscribe_all(state, lock);  // a handler that was still running can have subscribed
+    }
   }
 }
 

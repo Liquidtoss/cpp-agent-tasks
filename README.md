@@ -59,6 +59,8 @@ With a subscription token the judge is Claude Code without any tools. With `ANTH
 | [`crash-safe-config`](tasks/crash-safe-config) | Migrate a configuration to two files that must always change together, with backup and rollback, so that a power failure or disk error at any step never loses or mixes settings | 25 | 19 |
 | [`paged-kv-cache`](tasks/paged-kv-cache) | Share the blocks of an LLM KV cache between sequences: copy on write, a prefix cache that survives hash collisions, exact eviction, calls that succeed or change nothing, and device copies that finish later | 32 | 23 |
 
+`HARNESS_TASKS_DIR=<folder>` runs the same commands on tasks kept somewhere else, such as a private held-out set.
+
 ## Results
 
 10 trials per model on each task, December 22, 2026, with Claude Code. Details, limits and the pilots are in [docs/results.md](docs/results.md).
