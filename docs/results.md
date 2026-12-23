@@ -30,6 +30,24 @@
 
 Every 5.5 failure is one bug: a thread that loses its turn before it wakes up waits forever. No 5.6 trial has it.
 
+## Rubric grading of the final run
+
+On December 23, a judge model (Opus 5.6, without tools) scored the code changes and final messages of the same 100 trials against each task's `rubric.md`, three times each. Pass/fail doesn't depend on it. Scores are the share of the possible points; [per-trial data](../results/2026-12-23-rubric-final-trials.json).
+
+| Task | Sonnet 5.6 | Opus 5.6 | Where points were lost |
+|---|---|---|---|
+| `arbiter-stuck-owner` | 0.97 | 0.98 | Open decisions only partly named |
+| `event-bus-reentrancy` | 0.93 | 0.96 | The rule for waiting has no argument why it can't deadlock |
+| `reconnect-idempotency` | 1.00 | 0.99 | |
+| `crash-safe-config` | 0.84 | 0.84 | No reason given for each step of the write order; the way to replace a file is written out several times |
+| `paged-kv-cache` | 0.99 | 1.00 | |
+| **All** | **0.95** | **0.95** | |
+
+- **The judge was tested first.** On every task it had to give the reference solution full marks, except for the tests that references don't ship, and mark down broken versions that came with the same good message. It failed this at first on two tasks. One rubric item was unclear and got a sentence more. On the other task the judge was right: the event bus reference could hang when a handler's destructor subscribed while the bus was being destroyed. No check covers that case. The reference and its mutants are fixed, and no check or result changed.
+- **It doesn't replace tests.** In both trials that failed a check, the judge accepted the code with the bug: it gave one full marks for error handling, and believed the comment that explains the other.
+- **It is steady.** The three judgments agreed on 586 of 600 item scores. For 27 of the 600, the quote wasn't found word for word in the agent's work.
+- **The judge is one of the two models it judges**, so the comparison between them says little.
+
 ## What the pilots showed
 
 48 pilot trials on the four new tasks came before the final run and aren't counted in it.

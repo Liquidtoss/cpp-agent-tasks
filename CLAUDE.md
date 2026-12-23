@@ -33,7 +33,7 @@ The workflow skills are not in this repository. They come from three plugins on 
 
 - Use `/factory:lite` for a routine change. Use `/factory:autopilot` for hard or new work, or when Lite hands a job up.
 - Prove a change with the `verify-harness` skill (`.claude/skills/verify-harness/SKILL.md`).
-- Never without the user's word in this run: starting agent trials, or changing `run-request.toml`, `republish-request.toml` or `rubric-request.toml`. A change to one of them on `main` starts paid runs, and `rubric-request.toml` does so on `claude/**` branches too. The ask-first list in `docs/plan.md` applies to every skill.
+- Never without the user's word in this run: starting agent trials, or changing `run-request.toml`, `republish-request.toml` or `rubric-request.toml`. A change to one of them on `main` starts paid runs. The ask-first list in `docs/plan.md` applies to every skill.
 - Never run a comment-removing skill such as `no-comments` on `tasks/`. Comments there are part of the benchmark.
 - For a benchmark task, read `docs/writing-tasks.md` first.
 - Specs and tickets are Markdown files in `.scratch/`. See `docs/agents/issue-tracker.md`.
