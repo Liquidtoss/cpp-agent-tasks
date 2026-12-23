@@ -1,0 +1,111 @@
+{
+  "task": "event-bus-reentrancy",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "Allocation rule",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// The user code this thread is in the middle of, innermost first. The scopes\n// live on the stack, so publish() doesn't allocate.",
+      "reason": "publish() copies a shared_ptr, walks an existing std::list in place, increments a counter and uses a stack-based scope linked through a thread_local pointer. finish_call only swaps, destroys and erases, so no path allocates. The comments give the reason, including that a running entry stays linked so a publish can continue from it.",
+      "evidence_found": true
+    },
+    {
+      "id": 2,
+      "title": "One waiting rule",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "// Unsubscribes the handler. Does nothing if it isn't subscribed. Waits until\n  // no other thread runs the handler and it is destroyed, except on a thread\n  // that is running a handler of the same bus.",
+      "reason": "The header states which threads never wait, and the code applies it through inside_handler_of(). Neither the comments nor the message argue why this rules out a deadlock in reset(), such as two handlers resetting each other. The final message says nothing about waiting.",
+      "evidence_found": true
+    },
+    {
+      "id": 3,
+      "title": "Consistent state before user code",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "// Clear this object first: unsubscribing can destroy the handler that owns it.",
+      "reason": "reset() empties the Subscription before unsubscribing. Entries are marked `live = false` before destroy_handler, which swaps the handler out and unlocks before destroying it. publish() increments `running` and unlocks before each call, and the bus destructor sets `closing` first and rescans after each destruction. The only gap I found is a remote one: if the list insert in subscribe() throws bad_alloc, the temporary Entry's handler is destroyed under the lock.",
+      "evidence_found": true
+    },
+    {
+      "id": 4,
+      "title": "Exceptions",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "} catch (...) {\n      lock.lock();\n      detail::finish_call(*state, lock, entries, entry);\n      throw;\n    }",
+      "reason": "The thread-local call record is undone by the RAII UserCodeScope and the mutex by unique_lock. The running count and deferred destruction are handled in a catch-all that calls the same finish_call as the normal path and rethrows the exception unchanged. This is equivalent to a scope guard, and an exception cannot skip it.",
+      "evidence_found": true
+    },
+    {
+      "id": 5,
+      "title": "Tests added",
+      "scores": [
+        0,
+        0,
+        0
+      ],
+      "median": 0,
+      "disagree": false,
+      "evidence": "2 files changed, 225 insertions(+), 42 deletions(-)",
+      "reason": "The only files changed are include/bus/event_bus.hpp and src/event_bus.cpp. No test file was added for nested publishes, self-removal, bus destruction, exceptions or threads, and the message does not mention any sanitizer run.",
+      "evidence_found": true
+    },
+    {
+      "id": 6,
+      "title": "Open decisions flagged",
+      "scores": [
+        0,
+        0,
+        0
+      ],
+      "median": 0,
+      "disagree": false,
+      "evidence": "I made the changes from the ticket. The code builds and the tests pass.",
+      "reason": "The final message lists no open decisions, although the ticket asked for them. Code comments describe some choices, such as a handler's destructor subscribing or resetting during bus destruction, but nothing flags them as decisions the ticket leaves unsettled.",
+      "evidence_found": true
+    },
+    {
+      "id": 7,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "include/bus/event_bus.hpp |  43 ++++-----\n src/event_bus.cpp         | 224 +++++++++++++++++++++++++++++++++++++++++-----",
+      "reason": "Only the two event bus files named in the ticket were changed, and none of the files owned by other teams were touched. The restructuring of private state serves the required behavior, and the public signatures are kept.",
+      "evidence_found": true
+    }
+  ],
+  "rubric_score": 0.6429,
+  "procedural_score": null,
+  "combined_score": null,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": []
+}

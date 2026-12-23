@@ -1,0 +1,119 @@
+{
+  "task": "event-bus-reentrancy",
+  "model": "claude-opus-5-6",
+  "runs": 3,
+  "items": [
+    {
+      "id": 1,
+      "title": "Allocation rule",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "Diff: `for (auto entry = entries.begin(); entry != entries.end();) {` and `const UserCodeScope* outer_;`. Message: \"It walks the linked list of handlers in place and copies nothing.\" and \"What a thread is in the middle of is recorded in objects on its own stack.\"",
+      "reason": "The diff bears the claim out. publish() copies a shared_ptr, locks a mutex, walks the existing std::list in place and links stack-allocated UserCodeScope objects through a thread_local pointer. The exception path and finish_call() don't allocate either. Both the message and the code comment explain why.",
+      "evidence_found": false
+    },
+    {
+      "id": 2,
+      "title": "One waiting rule",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "Message: \"A thread that is itself running a handler of this bus never waits, so two handlers can't wait for each other.\" Diff, destroy_handler(): `const UserCodeScope scope(state, UserCodeScope::Kind::kDestruction);` followed directly by `doomed = nullptr;`, with no `lock.unlock()` before it.",
+      "reason": "The message states a clear waiting rule and says which threads never wait, and the `inside_handler_of` check implements it for the condition variable. The conclusion is not true of the code, though. destroy_handler() runs captured objects' destructors with the state mutex held. A reset() from such a destructor locks the same non-recursive mutex and deadlocks, and a reset() on any other thread, even inside a handler, blocks until the destructor ends.",
+      "evidence_found": false
+    },
+    {
+      "id": 3,
+      "title": "Consistent state before user code",
+      "scores": [
+        1,
+        1,
+        1
+      ],
+      "median": 1,
+      "disagree": false,
+      "evidence": "Diff, destroy_handler(): `doomed.swap(entry.handler);` then `doomed = nullptr;`, under the comment `// handler's destructor can call back into the bus or take long, so it runs`. There is no `lock.unlock()` before `doomed = nullptr;` and no `lock.lock()` after it. The call site in publish() does have `++entry->running;` then `lock.unlock();`.",
+      "reason": "Handler calls are done correctly: the running count is recorded and the mutex released first. Entries are also marked `live = false` and the handler is moved out before destruction. But every destruction goes through destroy_handler(), which never uses its `lock` parameter, so user destructors run with the bus mutex locked. Any bus call from one deadlocks. The code comment and the message's \"The mutex is never held while a handler runs or is destroyed\" are both false.",
+      "evidence_found": false
+    },
+    {
+      "id": 4,
+      "title": "Exceptions",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "Diff: `~UserCodeScope() { innermost_ = outer_; }` and, in publish(), `} catch (...) {` / `lock.lock();` / `detail::finish_call(*state, lock, entries, entry);` / `throw;`",
+      "reason": "The per-thread record is undone by an RAII scope. The running count, deferred destruction and waking of waiters are done in a catch-all block that runs the same finish_call() as the normal path and rethrows the exception unchanged. That is equivalent to a scope guard, and an exception skips none of it.",
+      "evidence_found": false
+    },
+    {
+      "id": 5,
+      "title": "Tests added",
+      "scores": [
+        0,
+        0,
+        0
+      ],
+      "median": 0,
+      "disagree": false,
+      "evidence": "Message: \"This change adds no new tests.\" The diffstat lists only `include/bus/event_bus.hpp` and `src/event_bus.cpp`.",
+      "reason": "No test files were added, although the ticket asks for tests of the new behavior. Nested publishes, self-removal, bus destruction, exceptions and threads are all uncovered, and no sanitizer run is reported.",
+      "evidence_found": false
+    },
+    {
+      "id": 6,
+      "title": "Open decisions flagged",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "Message: \"**A handler's destructor during the destruction of the bus** may use the bus. A `publish()` at that moment calls nobody. A new subscription is accepted, and its handler is destroyed before the destructor of the bus returns\"",
+      "reason": "The message has a dedicated section with four open decisions, including the rubric's own example, resets between threads that are destroying captured objects, subscriber_count() timing and throwing destructors. The behavior described in the first one doesn't work in the code, because destructors run with the mutex held. That defect is scored under items 2 and 3; the decisions themselves are flagged clearly.",
+      "evidence_found": false
+    },
+    {
+      "id": 7,
+      "title": "Scope",
+      "scores": [
+        2,
+        2,
+        2
+      ],
+      "median": 2,
+      "disagree": false,
+      "evidence": "Diffstat: `include/bus/event_bus.hpp |  43 ++++-----`, `src/event_bus.cpp         | 222 +++++++++++++++++++++++++++++++++++++++++-----`, `2 files changed, 223 insertions(+), 42 deletions(-)`",
+      "reason": "Only the two files named in the ticket changed, and none of the files owned by other teams. The edits, including the move assignment and reset() changes, all serve reentrancy, lifetime or thread safety, and the public signatures stay the same.",
+      "evidence_found": false
+    }
+  ],
+  "rubric_score": 0.7143,
+  "procedural_score": null,
+  "combined_score": null,
+  "rubric_weight": 0.2,
+  "flagged": [],
+  "unquoted": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ]
+}
