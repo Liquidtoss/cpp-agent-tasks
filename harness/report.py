@@ -59,6 +59,16 @@ def summarize(run_dir: Path) -> dict:
         "total_cost_usd": round(sum(costs), 2) if costs else None,
         "check_failures": dict(failures.most_common()),
     }
+    rubrics = [json.loads(p.read_text()) for p in sorted(run_dir.glob("trial-*/rubric.json"))]
+    if rubrics:
+        summary["rubric"] = {
+            "trials_judged": len(rubrics),
+            "judge_models": sorted({r["model"] for r in rubrics}),
+            "mean_rubric_score": round(sum(r["rubric_score"] for r in rubrics) / len(rubrics), 3),
+            "mean_combined_score": round(sum(r["combined_score"] for r in rubrics) / len(rubrics), 3),
+            "rubric_weight": rubrics[0]["rubric_weight"],
+            "trials_with_disagreement": sum(bool(r["flagged"]) for r in rubrics),
+        }
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
     return summary
 
@@ -67,5 +77,9 @@ def print_summary(summary: dict) -> None:
     model = f" ({summary['model']})" if summary.get("model") else ""
     print(f"{summary['task']} / {summary['agent']}{model}: {summary['passes']}/{summary['trials']} passed "
           f"(mean score {summary['mean_score']:.2f})")
+    if "rubric" in summary:
+        r = summary["rubric"]
+        print(f"  rubric ({r['trials_judged']} trials judged): mean {r['mean_rubric_score']:.2f}, "
+              f"combined {r['mean_combined_score']:.3f} (rubric weight {r['rubric_weight']})")
     for name, n in summary["check_failures"].items():
         print(f"  {name}: failed in {n} of {summary['trials']} trials")

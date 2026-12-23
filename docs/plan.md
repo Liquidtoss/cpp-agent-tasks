@@ -4,7 +4,7 @@ The roadmap for cpp-agent-tasks: a benchmark of take-home-sized C++ systems task
 
 ## Current scope: five tasks (approved by Amin, December 22, 2026)
 
-Five tasks, one per area, run with Claude models only. This comes before the stages below, and tasks 6 to 25, Codex, rubric grading and the held-out set wait.
+Five tasks, one per area, run with Claude models only. This comes before the stages below, and tasks 6 to 25 and Codex wait. Rubric grading and a small held-out set followed on December 23.
 
 - [x] Four new tasks: `event-bus-reentrancy`, `reconnect-idempotency`, `crash-safe-config` and `paged-kv-cache`. `arbiter-stuck-owner` stays as it is.
 - [x] Pilot: 2 trials per model (Sonnet 5.6, Opus 5.6) on each new task. Not counted in the results. Fix task flaws. A new task that every pilot trial passes gets one round of hardening and a second pilot.
@@ -46,13 +46,14 @@ Done when each agent has 10 or more recorded trials and FAILURES.md is written.
 
 ## Stage 2: LLM rubric grading
 
-- [ ] `harness/rubric.py` sends the task's `rubric.md`, the agent's diff and final message, and the workspace's CONTRIBUTING.md to a judge model. It returns, per rubric item, a score of 0 to 2 with quoted evidence, as JSON. Use the Anthropic Messages API through `urllib` (standard library only); the model is configurable; temperature 0.
-- [ ] Determinism: judge each trial 3 times, report the median, and flag items whose scores disagree.
-- [ ] Rubric QA:
+- [x] `harness/rubric.py` sends the task's `rubric.md`, the agent's diff and final message, and the workspace's CONTRIBUTING.md to a judge model. It returns, per rubric item, a score of 0 to 2 with quoted evidence, as JSON. Use the Anthropic Messages API through `urllib` (standard library only); the model is configurable; temperature 0. (Current models reject `temperature`, so the JSON is schema-constrained and stability comes from the repeated runs below.)
+- [x] Determinism: judge each trial 3 times, report the median, and flag items whose scores disagree.
+- [x] Rubric QA (`python -m harness rubric-qa`, on GitHub Actions through `rubric-request.toml`):
   - The reference solution, with a good final message, scores high.
   - Mutants score 0 on their matching items (for example, `raise_under_lock` on "faults outside the lock", `wall_clock` on "clock convention").
-- [ ] Pass/fail stays procedural. Report the rubric score separately, plus a combined score with the weighting documented in the README.
-- [ ] Unit tests with a fake judge.
+- [x] Judge the 100 trials of the final run: `docs/results.md`, "Rubric grading of the final run".
+- [x] Pass/fail stays procedural. Report the rubric score separately, plus a combined score with the weighting documented in the README.
+- [x] Unit tests with a fake judge.
 
 ## Stage 3: Shortcut hardening
 
@@ -106,8 +107,8 @@ Inference serving
 
 ## Stage 5: Held-out set
 
-- [ ] A separate private repo, `cpp-agent-tasks-heldout`, with 5 tasks in the same format that are never published.
-- [ ] The harness takes `--tasks-dir`, so the held-out set runs with the same commands.
+- [ ] 5 tasks in the same format that are never published, in a folder of a private repository. (Two are written; December 23, 2026.)
+- [x] The harness reads `HARNESS_TASKS_DIR`, so the held-out set runs with the same commands.
 
 ## Stage 6: Results and release
 

@@ -7,7 +7,6 @@
 #include <map>
 #include <mutex>
 #include <utility>
-#include <vector>
 
 namespace bus {
 
@@ -33,6 +32,7 @@ struct BusState {
   std::map<Topic, Entries> topics;
   std::uint64_t next_id = 1;
   std::size_t handlers = 0;  // not yet destroyed, subscribed or not
+  bool closing = false;      // the bus is being destroyed: publishes call no more handlers
 };
 
 namespace {
@@ -120,6 +120,25 @@ Entries::iterator finish_call(BusState& state, Lock& lock, Entries& entries, Ent
   return std::next(entry);
 }
 
+// Unsubscribes all handlers, and destroys those that aren't running. One at a
+// time, and from the start each time: a destructor can subscribe, and reset()
+// any other handler, which is still subscribed then.
+void unsubscribe_all(BusState& state, Lock& lock) {
+  for (auto topic = state.topics.begin(); topic != state.topics.end();) {
+    Entries& entries = topic->second;
+    const auto entry = std::find_if(entries.begin(), entries.end(), [](const Entry& e) { return e.live; });
+    if (entry == entries.end()) {
+      ++topic;
+      continue;
+    }
+    entry->live = false;
+    if (entry->running > 0) continue;  // the last running call destroys the handler
+    destroy_handler(state, lock, *entry);
+    entries.erase(entry);
+    topic = state.topics.begin();
+  }
+}
+
 }  // namespace
 }  // namespace detail
 
@@ -159,24 +178,17 @@ EventBus::EventBus() : state_(std::make_shared<detail::BusState>()) {}
 
 EventBus::~EventBus() {
   detail::BusState& state = *state_;
-  std::vector<Handler> doomed;
   detail::Lock lock(state.mutex);
-  for (auto& [topic, entries] : state.topics) {
-    for (detail::Entry& e : entries) {
-      if (e.live && e.running == 0) doomed.push_back(std::exchange(e.handler, nullptr));
-      e.live = false;
-    }
-  }
-  lock.unlock();
-  const std::size_t count = doomed.size();
-  doomed.clear();
-  lock.lock();
-  state.handlers -= count;
+  state.closing = true;
+  detail::unsubscribe_all(state, lock);
   if (!detail::inside_handler_of(state)) {
     // The bus can be destroyed by the destructor of a handler. That handler is
     // gone only after this returns, so don't wait for it.
     const std::size_t own = detail::UserCodeScope::count(state, detail::UserCodeScope::Kind::kDestruction);
-    state.handler_destroyed.wait(lock, [&] { return state.handlers == own; });
+    while (state.handlers != own) {
+      state.handler_destroyed.wait(lock);
+      detail::unsubscribe_all(state, lock);  // a handler that was still running can have subscribed
+    }
   }
 }
 
@@ -199,6 +211,7 @@ void EventBus::publish(const Event& event) {
   detail::Entries& entries = found->second;
   const std::uint64_t first_new_id = state->next_id;
   for (auto entry = entries.begin(); entry != entries.end();) {
+    if (state->closing) return;
     if (!entry->live) {
       ++entry;
       continue;

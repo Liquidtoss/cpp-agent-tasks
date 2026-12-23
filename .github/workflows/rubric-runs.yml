@@ -1,0 +1,99 @@
+name: rubric-runs
+
+# Judges finished trials with an LLM, as described in rubric-request.toml, then
+# pushes the judgments to the run-results branch. No agent runs here.
+on:
+  push:
+    branches: [main]
+    paths: [rubric-request.toml]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: agent-runs
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      request: ${{ steps.plan.outputs.request }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - id: plan
+        run: |
+          echo "matrix=$(python scripts/run_request.py rubric-plan rubric-request.toml)" >> "$GITHUB_OUTPUT"
+          echo "request=$(python -c 'import re,tomllib;r=tomllib.load(open("rubric-request.toml","rb"))["request"];assert re.fullmatch(r"[A-Za-z0-9._-]+",r);print(r)')" >> "$GITHUB_OUTPUT"
+
+  judge:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      KIND: ${{ matrix.kind }}
+      TARGET: ${{ matrix.target }}
+      JUDGE: ${{ matrix.judge }}
+      REPEATS: ${{ matrix.repeats }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false  # the judge reads what agents wrote; keep tokens out of its reach
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the Claude Code version that the trials used
+        run: npm install -g @anthropic-ai/claude-code@2.1.355
+      - name: Judge
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p judged
+          if [ "$KIND" = qa ]; then
+            python -m harness rubric-qa "$TARGET" --model "$JUDGE" --runs "$REPEATS" --keep judged/qa | tee "judged/qa-$TARGET.txt"
+          else
+            git fetch -q --depth=1 origin run-results
+            git archive FETCH_HEAD "$TARGET" | tar -x -C judged
+            python -m harness rubric "judged/$TARGET" --model "$JUDGE" --runs "$REPEATS" | tee "judged/$TARGET/rubric.txt"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: judged-${{ strategy.job-index }}
+          path: |
+            judged/qa/**
+            judged/qa-*.txt
+            judged/**/rubric.txt
+            judged/**/rubric.json
+          if-no-files-found: warn
+
+  publish:
+    needs: [plan, judge]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Merge the judgments
+        run: |
+          mkdir merged
+          for part in artifacts/*/; do cp -r "$part". merged/; done
+          find merged -name 'qa-*.txt' -o -name rubric.txt | sort | xargs cat > SUMMARY.txt
+          mv SUMMARY.txt merged/
+          cp rubric-request.toml merged/
+      - name: Push to the run-results branch
+        env:
+          REQUEST: ${{ needs.plan.outputs.request }}
+        run: sh scripts/publish_results.sh merged "$(date -u +%Y%m%d-%H%M%S)-${REQUEST}-${GITHUB_SHA::7}"

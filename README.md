@@ -16,6 +16,7 @@ tasks/<id>/
   reference/         files that make a correct solution when copied over the workspace
   mutants/<name>/    the reference with one deliberate mistake; the grader must fail each
   rubric.md          what an LLM grader should check beyond the tests
+  rubric_qa/         what the rubric judge must conclude about the reference and some mutants
   FAILURES.md        why agents fail, from sampled transcripts
 ```
 
@@ -31,6 +32,23 @@ A task is ready only when `python -m harness validate` passes:
 
 CI runs this on every push, on the runner and inside each task's Docker image.
 
+## Rubric grading
+
+Tests decide pass/fail. `rubric.md` covers what tests can't check well (conventions, open decisions flagged, scope), and a judge model scores it:
+
+```sh
+CLAUDE_CODE_OAUTH_TOKEN=... python -m harness rubric runs/arbiter-stuck-owner/<run>   # writes trial-NN/rubric.json
+CLAUDE_CODE_OAUTH_TOKEN=... python -m harness rubric-qa arbiter-stuck-owner          # judge QA
+```
+
+With a subscription token the judge is Claude Code without any tools. With `ANTHROPIC_API_KEY` it is the Messages API. On GitHub Actions, committing a `rubric-request.toml` (see `rubric-request.example.toml`) to `main` starts the `rubric-runs` workflow, which judges trials from the `run-results` branch.
+
+- The judge gets the ticket, the rubric, the workspace's CONTRIBUTING.md, the agent's diff (build output and binaries left out) and its final message. It scores each item 0 (no), 1 (partly) or 2 (yes) with a quote, as JSON constrained by a schema. Quotes that don't appear in the diff or message are reported.
+- Each trial is judged 3 times (`--runs`). The median per item is reported, and items whose scores disagree are flagged. Current Claude models don't accept `temperature`, so repeating the judgment is what gives stability.
+- The judge model is `claude-opus-5-6` by default (`--model` or `RUBRIC_MODEL` to change it).
+- **Scores.** The rubric score is the sum of item medians over the maximum (2 per item). The combined score is `0.8 × procedural score + 0.2 × rubric score`. Pass/fail never depends on the rubric. `python -m harness report` shows both once trials have been judged.
+- **Rubric QA** (`rubric_qa/expectations.toml`): the judge must give the reference, with a good final message, top marks on the items it meets, and must mark down the matching item for mutants that break a convention (for example 0 for `raise_under_lock` on "faults outside the lock"), even though they come with the reference's message. The reference with a message that flags nothing must score 0 on open decisions.
+
 ## Tasks
 
 | Task | What the agent must do | Checks | Mutants |
@@ -40,6 +58,8 @@ CI runs this on every push, on the runner and inside each task's Docker image.
 | [`reconnect-idempotency`](tasks/reconnect-idempotency) | Make both ends of a command link safe across broken connections and restarts of the machine, with a journal that is written in the background, so that no command runs twice and every command ends exactly once | 36 | 29 |
 | [`crash-safe-config`](tasks/crash-safe-config) | Migrate a configuration to two files that must always change together, with backup and rollback, so that a power failure or disk error at any step never loses or mixes settings | 25 | 19 |
 | [`paged-kv-cache`](tasks/paged-kv-cache) | Share the blocks of an LLM KV cache between sequences: copy on write, a prefix cache that survives hash collisions, exact eviction, calls that succeed or change nothing, and device copies that finish later | 32 | 23 |
+
+`HARNESS_TASKS_DIR=<folder>` runs the same commands on tasks kept somewhere else, such as a private held-out set.
 
 ## Results
 
