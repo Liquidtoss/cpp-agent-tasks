@@ -13,7 +13,7 @@ Handlers and threads can now subscribe, reset, publish and destroy the bus at an
 
 ## Decisions the ticket doesn't settle
 
-1. **A handler's destructor during the destruction of the bus** may reset a `Subscription`. I didn't settle what a new subscription made at that moment should do.
+1. **A handler's destructor during the destruction of the bus** may use the bus. A `publish()` at that moment calls nobody. A new subscription is accepted, and its handler is destroyed before the destructor of the bus returns, so a destructor that always subscribes again would never let it end.
 2. **Two threads that destroy captured objects of each other's handlers** aren't in a handler, so a `reset()` there waits.
 3. **`subscriber_count()`** drops as soon as a handler is unsubscribed, even while its last call is still running.
 4. **An exception from the destructor of a captured object** ends the program, as usual in C++.
