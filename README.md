@@ -109,7 +109,7 @@ Five tasks, one from each of five areas: concurrency, memory lifetime, protocols
 - [x] First agent runs on task 1 (Claude Code) and failure analysis
 - [x] Tasks on memory lifetime, protocols, durability and inference serving
 - [x] Claude Code runs on all five tasks, 10 trials per model, and failure analysis
-- [ ] A held-out private set, so published tasks leaking into training data don't end the evaluation
+- [x] Two held-out tasks, kept private so that published tasks leaking into training data don't end the evaluation (three more planned)
 
 ## License
 
